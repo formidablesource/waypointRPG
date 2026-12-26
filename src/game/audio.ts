@@ -2,11 +2,26 @@ import type { DayPhase, WeatherKind } from '../shared/homestead';
 import type { ZoneId } from '../shared/dungeon';
 
 export type CombatVoiceKind = 'GRUNT' | 'SHOUT' | 'CAST' | 'DODGE' | 'HURT' | 'BOSS_ROAR';
+export type FootstepSurface = 'STONE' | 'GRASS' | 'WOOD' | 'DUNGEON' | 'WET';
+
+// Musical note frequencies (Hz) for zone-specific procedural lute & harp motifs
+const TOWN_DAY_SCALE = [293.66, 329.63, 349.23, 392.0, 440.0, 523.25, 587.33, 659.25]; // D Dorian
+const TOWN_NIGHT_SCALE = [220.0, 261.63, 293.66, 329.63, 392.0, 440.0, 523.25]; // A minor pentatonic
+const HOMESTEAD_SCALE = [261.63, 293.66, 329.63, 392.0, 440.0, 523.25, 587.33]; // C major pentatonic
+const DUNGEON_SCALE = [146.83, 164.81, 174.61, 220.0, 233.08, 261.63, 293.66]; // D Phrygian/minor low register
+
+const LUTE_PHRASE_PATTERNS: number[][] = [
+  [0, 2, 4, 2, 3, 5, 4, 2],
+  [0, 4, 3, 2, 1, 2, 4, 3],
+  [2, 4, 6, 4, 5, 3, 2, 0],
+  [0, 1, 2, 4, 2, 3, 1, 0],
+];
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
   public muted = false;
   public ambientEnabled = true;
+  public musicEnabled = true;
   public voiceEnabled = true;
   public volumeScale = 0.45;
 
@@ -15,7 +30,18 @@ class SoundEngine {
   private windFilter: BiquadFilterNode | null = null;
   private rainGain: GainNode | null = null;
   private droneGain: GainNode | null = null;
+  private droneOsc: OscillatorNode | null = null;
   private lastAmbienceBurstAt = 0;
+  private lastBirdAt = 0;
+  private lastDripAt = 0;
+  private lastPlinkAt = 0;
+  private lastFootstepAt = 0;
+
+  // Procedural lute/harp sequencer state
+  private nextNoteAt = 0;
+  private noteStep = 0;
+  private phraseIndex = 0;
+  private lastZone: ZoneId | null = null;
 
   private ensureContext(): AudioContext | null {
     if (this.muted || this.volumeScale <= 0) return null;
@@ -93,6 +119,7 @@ class SoundEngine {
       droneFilter.connect(droneGain);
       droneGain.connect(ctx.destination);
       droneOsc.start();
+      this.droneOsc = droneOsc;
       this.droneGain = droneGain;
     } catch {
       // Ignore WebAudio node initialization failures on restricted browsers
@@ -101,6 +128,120 @@ class SoundEngine {
 
   public unlock(): void {
     this.ensureContext();
+  }
+
+  /** Soft plucked lute/harp note using dual-oscillator attack & warm low-pass decay */
+  private pluckLute(freq: number, gainPeak: number, duration: number, warmthHz = 1650): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const scaled = Math.max(0.0002, gainPeak * Math.max(0.05, Math.min(1, this.volumeScale)));
+
+    const oscA = ctx.createOscillator();
+    const oscB = ctx.createOscillator();
+    oscA.type = 'triangle';
+    oscB.type = 'sawtooth';
+    oscA.frequency.setValueAtTime(freq, now);
+    oscB.frequency.setValueAtTime(freq * 2, now);
+
+    const mixA = ctx.createGain();
+    const mixB = ctx.createGain();
+    mixA.gain.value = 0.78;
+    mixB.gain.value = 0.22;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.Q.value = 1.4;
+    filter.frequency.setValueAtTime(warmthHz, now);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(220, freq * 1.15), now + duration);
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(scaled, now + 0.012);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    oscA.connect(mixA);
+    oscB.connect(mixB);
+    mixA.connect(filter);
+    mixB.connect(filter);
+    filter.connect(env);
+    env.connect(ctx.destination);
+
+    oscA.start(now);
+    oscB.start(now);
+    oscA.stop(now + duration + 0.04);
+    oscB.stop(now + duration + 0.04);
+  }
+
+  private tickMusic(params: {
+    zone: ZoneId;
+    weather: WeatherKind;
+    dayPhase: DayPhase;
+  }): void {
+    if (this.muted || !this.musicEnabled || this.volumeScale <= 0.02) return;
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+
+    const ms = performance.now();
+    if (this.lastZone !== params.zone) {
+      this.lastZone = params.zone;
+      this.noteStep = 0;
+      this.phraseIndex = (this.phraseIndex + 1) % LUTE_PHRASE_PATTERNS.length;
+      this.nextNoteAt = ms + 450;
+      return;
+    }
+    if (ms < this.nextNoteAt) return;
+
+    const isDungeon = params.zone === 'DUNGEON';
+    const isHomestead = params.zone === 'HOMESTEAD';
+    const isNight = params.dayPhase === 'NIGHT';
+    const isStorm = params.weather === 'STORM';
+
+    const scale = isDungeon
+      ? DUNGEON_SCALE
+      : isHomestead
+        ? HOMESTEAD_SCALE
+        : isNight
+          ? TOWN_NIGHT_SCALE
+          : TOWN_DAY_SCALE;
+    const pattern = LUTE_PHRASE_PATTERNS[this.phraseIndex];
+    const idx = pattern[this.noteStep % pattern.length] % scale.length;
+    const freq = scale[idx];
+
+    if (isDungeon) {
+      // Sparse deep cavern harp/chord with long tail
+      this.pluckLute(freq, 0.048, 2.2, 720);
+      if (this.noteStep % 4 === 0) {
+        this.pluckLute(scale[0] * 0.5, 0.036, 3.0, 420);
+      }
+      this.nextNoteAt = ms + (1450 + Math.random() * 950);
+    } else if (isHomestead) {
+      // Warm gentle acoustic homestead cadence
+      this.pluckLute(freq, 0.052, 1.35, 1600);
+      if (this.noteStep % 4 === 0) {
+        this.pluckLute(scale[0] * 0.5, 0.032, 1.8, 920);
+      }
+      this.nextNoteAt = ms + (620 + Math.random() * 240);
+    } else {
+      // Britannia town lute: brisker daytime, hushed nocturnal lullaby
+      const gain = isStorm ? 0.034 : isNight ? 0.04 : 0.048;
+      const dur = isNight ? 1.65 : 1.15;
+      const warmth = isNight ? 1150 : 1850;
+      this.pluckLute(freq, gain, dur, warmth);
+      if (this.noteStep % 4 === 0) {
+        const bassIdx = this.noteStep % 8 === 0 ? 0 : 3;
+        this.pluckLute(scale[bassIdx % scale.length] * 0.5, gain * 0.65, 1.75, 860);
+      }
+      this.nextNoteAt = ms + (isNight ? 880 + Math.random() * 340 : 520 + Math.random() * 190);
+    }
+
+    this.noteStep += 1;
+    if (this.noteStep >= pattern.length) {
+      this.noteStep = 0;
+      this.phraseIndex = (this.phraseIndex + 1 + (Math.random() < 0.35 ? 1 : 0)) % LUTE_PHRASE_PATTERNS.length;
+      // Gentle musical breath between phrases
+      this.nextNoteAt += isDungeon ? 1600 + Math.random() * 1400 : isNight ? 1100 + Math.random() * 900 : 750 + Math.random() * 550;
+    }
   }
 
   public updateAmbience(params: {
@@ -120,58 +261,124 @@ class SoundEngine {
         : params.zone === 'DUNGEON'
           ? 0.012 * master
           : params.weather === 'STORM'
-            ? 0.055 * master
+            ? 0.062 * master
             : params.weather === 'SNOW'
-              ? 0.045 * master
+              ? 0.048 * master
               : params.weather === 'RAIN' || params.weather === 'OVERCAST'
-                ? 0.025 * master
+                ? 0.028 * master
                 : 0.014 * master;
 
     const rainTarget =
       master <= 0 || params.zone === 'DUNGEON'
         ? 0.0001
         : params.weather === 'STORM'
-          ? 0.072 * master
+          ? 0.078 * master
           : params.weather === 'RAIN'
-            ? 0.052 * master
+            ? 0.056 * master
             : 0.0001;
 
-    const droneTarget = master <= 0 ? 0.0001 : params.zone === 'DUNGEON' ? 0.032 * master : 0.0001;
+    const droneTarget = master <= 0 ? 0.0001 : params.zone === 'DUNGEON' ? 0.036 * master : 0.0001;
 
     if (this.windGain) this.windGain.gain.setTargetAtTime(windTarget, now, 0.45);
     if (this.windFilter) {
       this.windFilter.frequency.setTargetAtTime(
-        params.weather === 'STORM' ? 520 : params.weather === 'SNOW' ? 420 : 280,
+        params.weather === 'STORM' ? 540 : params.weather === 'SNOW' ? 420 : 280,
         now,
         0.5,
       );
     }
     if (this.rainGain) this.rainGain.gain.setTargetAtTime(rainTarget, now, 0.45);
     if (this.droneGain) this.droneGain.gain.setTargetAtTime(droneTarget, now, 0.55);
+    if (this.droneOsc && params.zone === 'DUNGEON') {
+      // Subtle slow cavern pitch breathing
+      this.droneOsc.frequency.setTargetAtTime(60 + Math.sin(now * 0.25) * 4.5, now, 0.3);
+    }
 
-    // Subtle organic hearth crackle or night crickets every ~1.2s
+    this.tickMusic(params);
+
+    if (master <= 0.03) return;
     const ms = performance.now();
-    if (master > 0.03 && ms - this.lastAmbienceBurstAt > 1100) {
+
+    // Hearth crackle or night crickets
+    if (ms - this.lastAmbienceBurstAt > 1100) {
       this.lastAmbienceBurstAt = ms;
       if (params.nearFire || params.zone === 'HOMESTEAD') {
         if (Math.random() < 0.72) {
-          this.tone(1800 + Math.random() * 1400, 900, 0.035, 'square', 0.014);
+          this.tone(1800 + Math.random() * 1400, 900, 0.035, 'square', 0.015);
         }
       } else if (params.zone === 'TOWN' && params.dayPhase === 'NIGHT' && params.weather === 'CLEAR') {
         if (Math.random() < 0.55) {
-          this.tone(3200, 3450, 0.06, 'sine', 0.01);
-          this.tone(3200, 3450, 0.06, 'sine', 0.01, 0.09);
+          this.tone(3200, 3450, 0.06, 'sine', 0.011);
+          this.tone(3200, 3450, 0.06, 'sine', 0.011, 0.09);
         }
       }
     }
+
+    // Dawn / daytime birdsong in Britannia towns & homestead during calm weather
+    if (
+      params.zone !== 'DUNGEON' &&
+      (params.dayPhase === 'DAWN' || params.dayPhase === 'DAY') &&
+      (params.weather === 'CLEAR' || params.weather === 'OVERCAST') &&
+      ms - this.lastBirdAt > 3600
+    ) {
+      this.lastBirdAt = ms + Math.random() * 3400;
+      const base = 1850 + Math.random() * 900;
+      this.tone(base, base * 1.28, 0.09, 'sine', 0.016);
+      this.tone(base * 1.18, base * 0.92, 0.08, 'sine', 0.014, 0.11);
+      if (Math.random() < 0.5) {
+        this.tone(base * 1.35, base * 1.52, 0.07, 'sine', 0.012, 0.24);
+      }
+    }
+
+    // Subtle raindrop plinks on puddles/roofs during rain or storm
+    if (
+      params.zone !== 'DUNGEON' &&
+      (params.weather === 'RAIN' || params.weather === 'STORM') &&
+      ms - this.lastPlinkAt > (params.weather === 'STORM' ? 280 : 480)
+    ) {
+      this.lastPlinkAt = ms + Math.random() * 240;
+      const f = 1400 + Math.random() * 1400;
+      this.tone(f, f * 1.32, 0.045, 'sine', 0.01);
+    }
+
+    // Resonant dungeon cavern water drips with faint echo
+    if (params.zone === 'DUNGEON' && ms - this.lastDripAt > 2400) {
+      this.lastDripAt = ms + Math.random() * 2800;
+      const f = 760 + Math.random() * 480;
+      this.tone(f, f * 1.55, 0.09, 'sine', 0.022);
+      this.tone(f * 0.98, f * 1.48, 0.07, 'sine', 0.008, 0.22);
+    }
   }
 
-  public playThunder(): void {
+  public playFootstep(surface: FootstepSurface = 'STONE'): void {
+    if (this.muted || !this.ambientEnabled) return;
+    const ms = performance.now();
+    if (ms - this.lastFootstepAt < 250) return;
+    this.lastFootstepAt = ms;
+    const jitter = 0.9 + Math.random() * 0.22;
+
+    if (surface === 'WET') {
+      this.tone(620 * jitter, 240 * jitter, 0.065, 'triangle', 0.028);
+      this.tone(1600 * jitter, 900 * jitter, 0.045, 'sine', 0.018, 0.012);
+    } else if (surface === 'GRASS') {
+      this.tone(190 * jitter, 95 * jitter, 0.06, 'triangle', 0.022);
+    } else if (surface === 'WOOD') {
+      this.tone(240 * jitter, 118 * jitter, 0.055, 'triangle', 0.03);
+    } else if (surface === 'DUNGEON') {
+      this.tone(165 * jitter, 76 * jitter, 0.07, 'triangle', 0.032);
+      this.tone(155 * jitter, 70 * jitter, 0.06, 'sine', 0.01, 0.09);
+    } else {
+      this.tone(290 * jitter, 128 * jitter, 0.048, 'triangle', 0.026);
+    }
+  }
+
+  public playThunder(intensity = 0.85): void {
     const ctx = this.ensureContext();
     if (!ctx || !this.ambientEnabled) return;
-    const scale = Math.max(0.05, Math.min(1, this.volumeScale));
-    this.tone(95, 34, 0.85, 'sawtooth', 0.14 * scale);
-    this.tone(68, 28, 1.15, 'triangle', 0.16 * scale, 0.12);
+    const scale = Math.max(0.05, Math.min(1, this.volumeScale)) * Math.max(0.35, Math.min(1.1, intensity));
+    this.tone(110, 32, 0.95, 'sawtooth', 0.14 * scale);
+    this.tone(72, 26, 1.35, 'triangle', 0.17 * scale, 0.12);
+    this.tone(54, 24, 1.1, 'sine', 0.11 * scale, 0.42);
   }
 
   public playCombatVoice(kind: CombatVoiceKind): void {

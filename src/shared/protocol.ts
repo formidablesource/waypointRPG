@@ -22,6 +22,7 @@ import type {
 } from './assetPlaces.ts';
 
 export type HeroHairStyle = 'SHORT' | 'LONG' | 'PONYTAIL' | 'TOPKNOT' | 'BALD';
+export type EnchantAuraRung = 'NONE' | 'MAGIC' | 'RARE' | 'EPIC' | 'LEGENDARY';
 
 export interface GearVisual {
   weaponStyle: 'SWORD' | 'CLAYMORE' | 'DAGGER' | 'BOW' | 'STAFF' | 'NONE';
@@ -40,6 +41,8 @@ export interface GearVisual {
   headwearStyle?: HeroHeadwearStyle;
   backStyle?: HeroBackStyle;
   moveStyle?: HeroMoveStyle;
+  weaponAuraRung?: EnchantAuraRung;
+  armorAuraRung?: EnchantAuraRung;
 }
 
 export interface RemotePlayerState {

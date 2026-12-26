@@ -15,6 +15,7 @@ import {
   Gamepad2,
   Hammer,
   Handshake,
+  Hand,
   Heart,
   Home,
   Lock,
@@ -26,6 +27,7 @@ import {
   Moon,
   MoreHorizontal,
   Mouse,
+  Music,
   Pencil,
   Shield,
   ShoppingBag,
@@ -43,6 +45,8 @@ import {
   VolumeX,
   Wind,
   Zap,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { AdventuresGuideDrawer, type GuideDrawerTab, type UaMacroCommand } from './components/AdventuresGuideDrawer';
 import { CharacterCreatorScreen, type CharacterCreationResult } from './components/CharacterCreatorScreen';
@@ -552,6 +556,33 @@ function nearestStationDist(
   return { station: best, dist: bestDist };
 }
 
+function resolveEnchantRung(item?: InventoryItem): 'NONE' | 'MAGIC' | 'RARE' | 'EPIC' | 'LEGENDARY' {
+  if (!item) return 'NONE';
+  const modCount = item.mods?.length ?? 0;
+  const lowerName = (item.name || '').toLowerCase();
+  const isLegendaryTier =
+    item.rarity === 'EPIC' &&
+    (Boolean(item.isExceptional) ||
+      modCount >= 4 ||
+      lowerName.includes('legend') ||
+      lowerName.includes('mythic') ||
+      lowerName.includes('artifact'));
+  if (isLegendaryTier) return 'LEGENDARY';
+  if (item.rarity === 'EPIC') return 'EPIC';
+  if (item.rarity === 'RARE' && item.isExceptional && modCount >= 3) return 'EPIC';
+  if (item.rarity === 'RARE') return 'RARE';
+  if (item.rarity === 'MAGIC') return 'MAGIC';
+  return 'NONE';
+}
+
+const ENCHANT_RUNG_RANK: Record<'NONE' | 'MAGIC' | 'RARE' | 'EPIC' | 'LEGENDARY', number> = {
+  NONE: 0,
+  MAGIC: 1,
+  RARE: 2,
+  EPIC: 3,
+  LEGENDARY: 4,
+};
+
 function computeGearVisual(
   profile: AdventurerProfile,
   appearance: HeroAppearance = DEFAULT_HERO_APPEARANCE,
@@ -561,6 +592,17 @@ function computeGearVisual(
   const offHand = byId(profile.equipment.OFF_HAND);
   const helm = byId(profile.equipment.HELM);
   const chest = byId(profile.equipment.CHEST);
+  const hands = byId(profile.equipment.HANDS);
+  const feet = byId(profile.equipment.FEET);
+  const neck = byId(profile.equipment.NECK);
+  const cloak = byId(profile.equipment.CLOAK);
+
+  const weaponAuraRung = resolveEnchantRung(mainHand);
+  let armorAuraRung: 'NONE' | 'MAGIC' | 'RARE' | 'EPIC' | 'LEGENDARY' = 'NONE';
+  for (const piece of [chest, helm, hands, feet, neck, cloak, offHand]) {
+    const r = resolveEnchantRung(piece);
+    if (ENCHANT_RUNG_RANK[r] > ENCHANT_RUNG_RANK[armorAuraRung]) armorAuraRung = r;
+  }
 
   let weaponStyle: GearVisual['weaponStyle'] = 'NONE';
   if (mainHand) {
@@ -574,13 +616,17 @@ function computeGearVisual(
     } else weaponStyle = 'SWORD';
   }
   const weaponColor = mainHand
-    ? mainHand.isExceptional
-      ? '#f4d37a'
-      : mainHand.rarity === 'EPIC'
-        ? '#c084fc'
-        : mainHand.rarity === 'RARE'
-          ? '#60a5fa'
-          : '#d9e1ec'
+    ? weaponAuraRung === 'LEGENDARY'
+      ? '#facc15'
+      : weaponAuraRung === 'EPIC'
+        ? '#fb923c'
+        : weaponAuraRung === 'RARE'
+          ? '#c4b5fd'
+          : weaponAuraRung === 'MAGIC'
+            ? '#38bdf8'
+            : mainHand.isExceptional
+              ? '#f4d37a'
+              : '#d9e1ec'
     : '#d9e1ec';
 
   let armorStyle: GearVisual['armorStyle'] = 'CLOTH';
@@ -619,6 +665,8 @@ function computeGearVisual(
     headwearStyle: appearance.headwearStyle,
     backStyle: appearance.backStyle,
     moveStyle: appearance.moveStyle,
+    weaponAuraRung,
+    armorAuraRung,
   };
 }
 
@@ -729,6 +777,7 @@ function GameApp() {
   const [keybinds, setKeybinds] = useState<KeybindMap>(() => loadKeybinds());
   const [hudCustomizerOpen, setHudCustomizerOpen] = useState(false);
   const [ambientEnabled, setAmbientEnabled] = useState(true);
+  const [musicEnabled, setMusicEnabled] = useState(true);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
 
   const [partyEnteredDungeons, setPartyEnteredDungeons] = useState<Record<string, boolean>>(() => {
@@ -3145,7 +3194,8 @@ function GameApp() {
           }
         }
       },
-      onWeatherLightning: () => soundEngine.playThunder(),
+      onWeatherLightning: (intensity) => soundEngine.playThunder(intensity),
+      onFootstep: (surface) => soundEngine.playFootstep(surface),
       onSelectEnemy: (id) => setSelectedEnemyId(id),
       onPickupLoot: (lootId) => {
         if (profileRef.current.ghostMode) {
@@ -3353,6 +3403,9 @@ function GameApp() {
   useEffect(() => {
     soundEngine.ambientEnabled = ambientEnabled;
   }, [ambientEnabled]);
+  useEffect(() => {
+    soundEngine.musicEnabled = musicEnabled;
+  }, [musicEnabled]);
   useEffect(() => {
     soundEngine.voiceEnabled = voiceEnabled;
   }, [voiceEnabled]);
@@ -6391,20 +6444,115 @@ function GameApp() {
             </div>
           </div>
 
-          {/* Mobile Virtual Thumb Joystick (bottom-left) */}
+          {/* Hybrid Mobile & Tablet Touch Controls (Thumbstick + Right-Hand Action Arc) */}
           {showJoystick && (
-            <div
-              onPointerDown={handleJoyStart}
-              onPointerMove={handleJoyMove}
-              onPointerUp={handleJoyEnd}
-              onPointerCancel={handleJoyEnd}
-              className="pointer-events-auto fixed bottom-24 left-4 z-20 flex h-24 w-24 touch-none items-center justify-center rounded-full border border-[#b08e52]/45 bg-[#14171f]/65 shadow-lg"
-            >
+            <>
               <div
-                className="h-10 w-10 rounded-full border border-[#E5B24C]/80 bg-[#E5B24C]/35"
-                style={{ transform: `translate(${joyKnob.x}px, ${joyKnob.y}px)` }}
-              />
-            </div>
+                onPointerDown={handleJoyStart}
+                onPointerMove={handleJoyMove}
+                onPointerUp={handleJoyEnd}
+                onPointerCancel={handleJoyEnd}
+                aria-label="Movement thumbstick"
+                className="pointer-events-auto fixed z-20 flex h-28 w-28 touch-none items-center justify-center rounded-full border border-[#b08e52]/50 bg-[#14171f]/65 backdrop-blur-sm shadow-lg"
+                style={{
+                  left: 'max(16px, env(safe-area-inset-left, 16px))',
+                  bottom: 'max(92px, calc(env(safe-area-inset-bottom, 0px) + 84px))',
+                }}
+              >
+                <div
+                  className="h-11 w-11 rounded-full border border-[#E5B24C]/85 bg-[#E5B24C]/35 shadow-inner"
+                  style={{ transform: `translate(${joyKnob.x}px, ${joyKnob.y}px)` }}
+                />
+              </div>
+
+              {/* Right-hand thumb action arc (Attack, Interact, Dodge, Bandage) */}
+              <div
+                className="pointer-events-none fixed z-20 h-44 w-44"
+                style={{
+                  right: 'max(14px, env(safe-area-inset-right, 14px))',
+                  bottom: 'max(86px, calc(env(safe-area-inset-bottom, 0px) + 78px))',
+                }}
+              >
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    soundEngine.unlock();
+                    engineRef.current?.triggerMobileAttack();
+                  }}
+                  aria-label="Attack nearest target"
+                  className="pointer-events-auto absolute right-1 bottom-1 flex h-14 w-14 touch-none items-center justify-center rounded-full border-2 border-[#E5B24C]/80 bg-[#2a2216]/85 text-[#F4EFE2] shadow-lg backdrop-blur-sm active:scale-95 transition-transform"
+                >
+                  <Swords className="h-6 w-6 text-[#E5B24C]" />
+                </button>
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    soundEngine.unlock();
+                    engineRef.current?.triggerMobileInteract();
+                  }}
+                  aria-label="Interact"
+                  className="pointer-events-auto absolute right-[72px] bottom-2 flex h-12 w-12 touch-none items-center justify-center rounded-full border border-[#b08e52]/65 bg-[#14171f]/80 text-[#F4EFE2] shadow-lg backdrop-blur-sm active:scale-95 transition-transform"
+                >
+                  <Hand className="h-5 w-5 text-[#F4EFE2]" />
+                </button>
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    handleDodgeRoll();
+                  }}
+                  aria-label="Dodge roll"
+                  className="pointer-events-auto absolute right-[60px] bottom-[68px] flex h-12 w-12 touch-none items-center justify-center rounded-full border border-sky-400/55 bg-[#14171f]/80 text-sky-200 shadow-lg backdrop-blur-sm active:scale-95 transition-transform"
+                >
+                  <Wind className="h-5 w-5" />
+                </button>
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    handleApplyBandage();
+                  }}
+                  aria-label="Apply bandage"
+                  className="pointer-events-auto absolute right-2 bottom-[74px] flex h-12 w-12 touch-none items-center justify-center rounded-full border border-emerald-400/55 bg-[#14171f]/80 text-emerald-200 shadow-lg backdrop-blur-sm active:scale-95 transition-transform"
+                >
+                  <Heart className="h-5 w-5" />
+                </button>
+              </div>
+
+              {/* Compact camera zoom controls for one-handed phone/tablet play */}
+              <div
+                className="pointer-events-auto fixed z-20 flex flex-col gap-1.5"
+                style={{
+                  right: 'max(14px, env(safe-area-inset-right, 14px))',
+                  bottom: 'max(276px, calc(env(safe-area-inset-bottom, 0px) + 268px))',
+                }}
+              >
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    engineRef.current?.zoomBy(-3.2);
+                  }}
+                  aria-label="Zoom in"
+                  className="flex h-11 w-11 touch-none items-center justify-center rounded-full border border-white/15 bg-[#14171f]/75 text-[#F4EFE2] backdrop-blur-sm active:scale-95 transition-transform"
+                >
+                  <ZoomIn className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    engineRef.current?.zoomBy(3.2);
+                  }}
+                  aria-label="Zoom out"
+                  className="flex h-11 w-11 touch-none items-center justify-center rounded-full border border-white/15 bg-[#14171f]/75 text-[#F4EFE2] backdrop-blur-sm active:scale-95 transition-transform"
+                >
+                  <ZoomOut className="h-4 w-4" />
+                </button>
+              </div>
+            </>
           )}
 
           {/* Player-to-Player Trade Modal */}
@@ -6627,6 +6775,18 @@ function GameApp() {
                   </span>
                   <span className={`font-mono text-[10.5px] ${ambientEnabled ? 'text-[#6CC490]' : 'text-[#9FA7B5]'}`}>
                     {ambientEnabled ? 'On' : 'Off'}
+                  </span>
+                </button>
+                <button
+                  onClick={() => setMusicEnabled((m) => !m)}
+                  className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-white/8 transition-colors"
+                >
+                  <span className="flex items-center gap-2 text-[#EBE5D8]">
+                    <Music className="h-3.5 w-3.5 text-[#9FA7B5]" />
+                    Lute Music
+                  </span>
+                  <span className={`font-mono text-[10.5px] ${musicEnabled ? 'text-[#6CC490]' : 'text-[#9FA7B5]'}`}>
+                    {musicEnabled ? 'On' : 'Off'}
                   </span>
                 </button>
                 <button

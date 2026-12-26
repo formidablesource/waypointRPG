@@ -44,7 +44,7 @@ import {
   type TownDef,
   type TownId,
 } from '../shared/world';
-import type { GearVisual, LiveEnemyState, RemotePlayerState, WorldLootDrop } from '../shared/protocol';
+import type { EnchantAuraRung, GearVisual, LiveEnemyState, RemotePlayerState, WorldLootDrop } from '../shared/protocol';
 import type { SkillCategory } from '../shared/britannia';
 import {
   CROPS,
@@ -135,7 +135,8 @@ export interface EngineCallbacks {
   onInteractTown: (item: TownInteractable) => void;
   onInteractNpc: (npc: TownNpcClickData) => void;
   onInteractHomestead?: (ev: HomesteadInteractEvent) => void;
-  onWeatherLightning?: () => void;
+  onWeatherLightning?: (intensity?: number) => void;
+  onFootstep?: (surface: 'STONE' | 'GRASS' | 'WOOD' | 'DUNGEON' | 'WET') => void;
   onSelectEnemy: (enemyId: string) => void;
   onPickupLoot: (lootId: string) => void;
   onClickChest: (chestId: string) => void;
@@ -388,8 +389,9 @@ interface OverworldChunkEntry {
   npcs: TownNpcEntry[];
   creatures: TownCreatureEntry[];
   dummies: Map<string, DummySpring>;
-  lanterns: { globeMat: THREE.MeshStandardMaterial; worldX: number; worldZ: number }[];
-  animatedProps: { obj: THREE.Object3D; kind: 'SAIL' | 'SIGN' | 'BEACON' }[];
+  groundMat?: THREE.MeshStandardMaterial;
+  lanterns: { globeMat: THREE.MeshStandardMaterial; halo?: THREE.Sprite; worldX: number; worldZ: number }[];
+  animatedProps: { obj: THREE.Object3D; kind: 'SAIL' | 'SIGN' | 'BEACON' | 'BANNER' }[];
   firefliesMesh: THREE.Points | null;
 }
 
@@ -408,6 +410,416 @@ function mulberry32Chunk(seed: number): () => number {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+function createSoftHaloTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
+    grad.addColorStop(0.0, 'rgba(255, 240, 195, 0.92)');
+    grad.addColorStop(0.26, 'rgba(255, 192, 102, 0.52)');
+    grad.addColorStop(0.62, 'rgba(255, 140, 48, 0.14)');
+    grad.addColorStop(1.0, 'rgba(255, 120, 30, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createRainRippleMaterial(tintHex = 0xcfe8ff): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      uProgress: { value: 0 },
+      uColor: { value: new THREE.Color(tintHex) },
+      uOpacity: { value: 0.45 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uProgress;
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      varying vec2 vUv;
+      void main() {
+        vec2 p = vUv - 0.5;
+        float d = length(p) * 2.0;
+        float r1 = smoothstep(0.07, 0.0, abs(d - uProgress * 0.92));
+        float r2 = smoothstep(0.055, 0.0, abs(d - max(0.0, uProgress - 0.24) * 0.92)) * 0.65;
+        float fade = (1.0 - uProgress) * (1.0 - smoothstep(0.85, 1.0, d));
+        float alpha = (r1 + r2) * fade * uOpacity;
+        if (alpha < 0.01) discard;
+        gl_FragColor = vec4(uColor, alpha);
+      }
+    `,
+  });
+}
+
+interface EnchantRungSpec {
+  primary: number;
+  secondary: number;
+  emissiveIntensity: number;
+  weaponCount: number;
+  armorCount: number;
+  orbitSpeed: number;
+  glowOpacity: number;
+  glowScale: number;
+  haloOpacity: number;
+  isTwinHelix: boolean;
+}
+
+const ENCHANT_RUNG_PALETTE: Record<Exclude<EnchantAuraRung, 'NONE'>, EnchantRungSpec> = {
+  MAGIC: {
+    primary: 0x38bdf8,
+    secondary: 0x7dd3fc,
+    emissiveIntensity: 0.28,
+    weaponCount: 10,
+    armorCount: 8,
+    orbitSpeed: 1.4,
+    glowOpacity: 0.22,
+    glowScale: 0.72,
+    haloOpacity: 0,
+    isTwinHelix: false,
+  },
+  RARE: {
+    primary: 0xc4b5fd,
+    secondary: 0x8b5cf6,
+    emissiveIntensity: 0.52,
+    weaponCount: 14,
+    armorCount: 14,
+    orbitSpeed: 1.85,
+    glowOpacity: 0.36,
+    glowScale: 0.9,
+    haloOpacity: 0,
+    isTwinHelix: false,
+  },
+  EPIC: {
+    primary: 0xfb923c,
+    secondary: 0xf97316,
+    emissiveIntensity: 0.95,
+    weaponCount: 22,
+    armorCount: 24,
+    orbitSpeed: 2.45,
+    glowOpacity: 0.58,
+    glowScale: 1.2,
+    haloOpacity: 0.48,
+    isTwinHelix: false,
+  },
+  LEGENDARY: {
+    primary: 0xfacc15,
+    secondary: 0xf59e0b,
+    emissiveIntensity: 1.38,
+    weaponCount: 28,
+    armorCount: 34,
+    orbitSpeed: 3.1,
+    glowOpacity: 0.78,
+    glowScale: 1.52,
+    haloOpacity: 0.74,
+    isTwinHelix: true,
+  },
+};
+
+function createEnchantGroundHaloMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: { value: 0 },
+      uPrimary: { value: new THREE.Color(0xfb923c) },
+      uSecondary: { value: new THREE.Color(0xf97316) },
+      uOpacity: { value: 0 },
+      uLegendary: { value: 0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform vec3 uPrimary;
+      uniform vec3 uSecondary;
+      uniform float uOpacity;
+      uniform float uLegendary;
+      varying vec2 vUv;
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float a = atan(p.y, p.x);
+        float outerRing = smoothstep(0.06, 0.0, abs(r - 0.86));
+        float innerRing = smoothstep(0.05, 0.0, abs(r - 0.58)) * mix(0.28, 0.9, uLegendary);
+        float runeTicks = step(0.45, sin(a * mix(6.0, 12.0, uLegendary) + uTime * 1.4)) * smoothstep(0.09, 0.0, abs(r - 0.72));
+        float pulse = 0.82 + 0.18 * sin(uTime * 3.2 + r * 6.0);
+        float softWash = smoothstep(1.0, 0.25, r) * 0.14;
+        float mask = (outerRing + innerRing + runeTicks * 0.55 + softWash) * pulse;
+        vec3 col = mix(uSecondary, uPrimary, outerRing + runeTicks * 0.5);
+        float alpha = mask * uOpacity;
+        if (alpha < 0.01) discard;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+}
+
+interface HeroEnchantAura {
+  weaponPoints: THREE.Points;
+  weaponPos: Float32Array;
+  weaponMat: THREE.PointsMaterial;
+  weaponPhases: Float32Array;
+  weaponGlow: THREE.Sprite;
+  weaponGlowMat: THREE.SpriteMaterial;
+  armorPoints: THREE.Points;
+  armorPos: Float32Array;
+  armorMat: THREE.PointsMaterial;
+  armorPhases: Float32Array;
+  groundHalo: THREE.Mesh;
+  groundHaloMat: THREE.ShaderMaterial;
+  weaponRung: EnchantAuraRung;
+  armorRung: EnchantAuraRung;
+  weaponStyle: GearVisual['weaponStyle'];
+  refs: HeroModelRefs;
+}
+
+const MAX_WEAPON_AURA_PTS = 28;
+const MAX_ARMOR_AURA_PTS = 34;
+
+function createHeroEnchantAura(
+  refs: HeroModelRefs,
+  haloTex: THREE.CanvasTexture | null,
+  haloGeo: THREE.PlaneGeometry,
+): HeroEnchantAura {
+  const weaponPos = new Float32Array(MAX_WEAPON_AURA_PTS * 3);
+  const weaponPhases = new Float32Array(MAX_WEAPON_AURA_PTS);
+  for (let i = 0; i < MAX_WEAPON_AURA_PTS; i++) {
+    weaponPhases[i] = i / MAX_WEAPON_AURA_PTS;
+  }
+  const wGeo = new THREE.BufferGeometry();
+  wGeo.setAttribute('position', new THREE.BufferAttribute(weaponPos, 3));
+  wGeo.setDrawRange(0, 0);
+  const weaponMat = new THREE.PointsMaterial({
+    color: 0xfb923c,
+    size: 0.14,
+    transparent: true,
+    opacity: 0.85,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const weaponPoints = new THREE.Points(wGeo, weaponMat);
+  weaponPoints.visible = false;
+  weaponPoints.frustumCulled = false;
+  refs.rightArm.add(weaponPoints);
+
+  const weaponGlowMat = new THREE.SpriteMaterial({
+    map: haloTex || undefined,
+    color: 0xfb923c,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const weaponGlow = new THREE.Sprite(weaponGlowMat);
+  weaponGlow.position.set(0.05, -0.35, 0.45);
+  weaponGlow.visible = false;
+  refs.rightArm.add(weaponGlow);
+
+  const armorPos = new Float32Array(MAX_ARMOR_AURA_PTS * 3);
+  const armorPhases = new Float32Array(MAX_ARMOR_AURA_PTS);
+  for (let i = 0; i < MAX_ARMOR_AURA_PTS; i++) {
+    armorPhases[i] = i / MAX_ARMOR_AURA_PTS;
+  }
+  const aGeo = new THREE.BufferGeometry();
+  aGeo.setAttribute('position', new THREE.BufferAttribute(armorPos, 3));
+  aGeo.setDrawRange(0, 0);
+  const armorMat = new THREE.PointsMaterial({
+    color: 0xfb923c,
+    size: 0.15,
+    transparent: true,
+    opacity: 0.72,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const armorPoints = new THREE.Points(aGeo, armorMat);
+  armorPoints.visible = false;
+  armorPoints.frustumCulled = false;
+  refs.root.add(armorPoints);
+
+  const groundHaloMat = createEnchantGroundHaloMaterial();
+  const groundHalo = new THREE.Mesh(haloGeo, groundHaloMat);
+  groundHalo.position.set(0, 0.06, 0);
+  groundHalo.visible = false;
+  refs.root.add(groundHalo);
+
+  return {
+    weaponPoints,
+    weaponPos,
+    weaponMat,
+    weaponPhases,
+    weaponGlow,
+    weaponGlowMat,
+    armorPoints,
+    armorPos,
+    armorMat,
+    armorPhases,
+    groundHalo,
+    groundHaloMat,
+    weaponRung: 'NONE',
+    armorRung: 'NONE',
+    weaponStyle: 'SWORD',
+    refs,
+  };
+}
+
+function applyHeroEnchantVisual(aura: HeroEnchantAura, vis: GearVisual): void {
+  const wRung: EnchantAuraRung = vis.weaponStyle === 'NONE' ? 'NONE' : (vis.weaponAuraRung ?? 'NONE');
+  const aRung: EnchantAuraRung = vis.armorAuraRung ?? 'NONE';
+  aura.weaponRung = wRung;
+  aura.armorRung = aRung;
+  aura.weaponStyle = vis.weaponStyle;
+
+  if (wRung === 'NONE') {
+    aura.weaponPoints.visible = false;
+    aura.weaponGlow.visible = false;
+    aura.refs.swordBlade.emissive.setHex(0x000000);
+    aura.refs.swordBlade.emissiveIntensity = 0;
+  } else {
+    const spec = ENCHANT_RUNG_PALETTE[wRung];
+    aura.weaponMat.color.setHex(spec.primary);
+    aura.weaponMat.size = wRung === 'LEGENDARY' ? 0.17 : wRung === 'EPIC' ? 0.15 : 0.12;
+    aura.weaponPoints.geometry.setDrawRange(0, spec.weaponCount);
+    aura.weaponPoints.visible = true;
+    aura.weaponGlowMat.color.setHex(spec.primary);
+    aura.weaponGlow.visible = true;
+    aura.refs.swordBlade.emissive.setHex(spec.primary);
+    aura.refs.swordBlade.emissiveIntensity = spec.emissiveIntensity;
+  }
+
+  if (aRung === 'NONE') {
+    aura.armorPoints.visible = false;
+    aura.groundHalo.visible = false;
+  } else {
+    const spec = ENCHANT_RUNG_PALETTE[aRung];
+    aura.armorMat.color.setHex(spec.primary);
+    aura.armorMat.size = aRung === 'LEGENDARY' ? 0.165 : aRung === 'EPIC' ? 0.145 : 0.12;
+    aura.armorPoints.geometry.setDrawRange(0, spec.armorCount);
+    aura.armorPoints.visible = true;
+    if (spec.haloOpacity > 0) {
+      aura.groundHaloMat.uniforms.uPrimary.value.setHex(spec.primary);
+      aura.groundHaloMat.uniforms.uSecondary.value.setHex(spec.secondary);
+      aura.groundHaloMat.uniforms.uLegendary.value = spec.isTwinHelix ? 1 : 0;
+      aura.groundHalo.visible = true;
+    } else {
+      aura.groundHalo.visible = false;
+    }
+  }
+}
+
+function updateHeroEnchantAura(aura: HeroEnchantAura, elapsed: number, ghostMode: boolean): void {
+  if (ghostMode) {
+    aura.weaponPoints.visible = false;
+    aura.weaponGlow.visible = false;
+    aura.armorPoints.visible = false;
+    aura.groundHalo.visible = false;
+    return;
+  }
+
+  if (aura.weaponRung !== 'NONE' && aura.weaponStyle !== 'NONE') {
+    const spec = ENCHANT_RUNG_PALETTE[aura.weaponRung];
+    aura.weaponPoints.visible = true;
+    aura.weaponGlow.visible = true;
+
+    const isStaff = aura.weaponStyle === 'STAFF';
+    const isClaymore = aura.weaponStyle === 'CLAYMORE';
+    const isDagger = aura.weaponStyle === 'DAGGER';
+    const isBow = aura.weaponStyle === 'BOW';
+
+    const baseZ = isStaff ? 0.08 : isBow ? 0.25 : isClaymore ? 0.52 : isDagger ? 0.34 : 0.44;
+    const baseY = isStaff ? 0.35 : -0.35;
+    const span = isStaff ? 0.65 : isClaymore ? 1.15 : isDagger ? 0.5 : isBow ? 0.95 : 0.85;
+    const radBase = isStaff ? 0.26 : isBow ? 0.34 : 0.14;
+
+    const arr = aura.weaponPos;
+    const count = spec.weaponCount;
+    for (let i = 0; i < count; i++) {
+      const cyc = (aura.weaponPhases[i] + elapsed * (0.65 + (i % 3) * 0.14)) % 1;
+      const ang = cyc * Math.PI * 2 * (spec.isTwinHelix ? 2.5 : 1.5) + i * 1.13 + elapsed * spec.orbitSpeed * 0.45;
+      const r = radBase * (0.65 + 0.5 * Math.sin(cyc * Math.PI));
+      const idx = i * 3;
+      if (isStaff) {
+        arr[idx] = Math.cos(ang) * r;
+        arr[idx + 1] = baseY + cyc * span;
+        arr[idx + 2] = baseZ + Math.sin(ang) * r;
+      } else {
+        arr[idx] = Math.cos(ang) * r;
+        arr[idx + 1] = baseY + Math.sin(ang) * r;
+        arr[idx + 2] = baseZ + cyc * span * 0.82 - span * 0.2;
+      }
+    }
+    (aura.weaponPoints.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    const pulse = 0.86 + Math.sin(elapsed * spec.orbitSpeed * 2.1) * 0.16;
+    aura.weaponMat.opacity = Math.min(0.95, 0.52 + spec.glowOpacity * 0.5) * pulse;
+    aura.weaponGlow.position.set(0, isStaff ? 0.72 : -0.35, isStaff ? 0.08 : baseZ + span * 0.34);
+    const gs = spec.glowScale * (0.9 + Math.sin(elapsed * 4.5) * 0.12);
+    aura.weaponGlow.scale.set(gs, gs, 1);
+    aura.weaponGlowMat.opacity = spec.glowOpacity * pulse;
+    aura.refs.swordBlade.emissiveIntensity = spec.emissiveIntensity * (0.88 + Math.sin(elapsed * 3.8) * 0.18);
+  }
+
+  if (aura.armorRung !== 'NONE') {
+    const spec = ENCHANT_RUNG_PALETTE[aura.armorRung];
+    aura.armorPoints.visible = true;
+    const arr = aura.armorPos;
+    const count = spec.armorCount;
+    for (let i = 0; i < count; i++) {
+      const cyc = (aura.armorPhases[i] + elapsed * (0.34 + (i % 4) * 0.055)) % 1;
+      const helixOffset = spec.isTwinHelix && i % 2 === 1 ? Math.PI : 0;
+      const ang = cyc * Math.PI * 2 + elapsed * spec.orbitSpeed * 0.55 + helixOffset + i * (spec.isTwinHelix ? 0.55 : 1.05);
+      const radius = (spec.isTwinHelix ? 0.72 : 0.66) + Math.sin(cyc * Math.PI) * 0.18;
+      const idx = i * 3;
+      arr[idx] = Math.cos(ang) * radius;
+      arr[idx + 1] = 0.22 + cyc * 1.85;
+      arr[idx + 2] = Math.sin(ang) * radius;
+    }
+    (aura.armorPoints.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    aura.armorMat.opacity = (spec.isTwinHelix ? 0.85 : 0.68) * (0.85 + Math.sin(elapsed * 3.0) * 0.15);
+
+    if (spec.haloOpacity > 0) {
+      aura.groundHalo.visible = true;
+      aura.groundHaloMat.uniforms.uTime.value = elapsed;
+      aura.groundHaloMat.uniforms.uOpacity.value = spec.haloOpacity;
+      aura.groundHalo.rotation.y = elapsed * (spec.isTwinHelix ? 0.75 : 0.42);
+      const hs = spec.isTwinHelix ? 1.12 + Math.sin(elapsed * 2.6) * 0.06 : 1.0 + Math.sin(elapsed * 2.2) * 0.04;
+      aura.groundHalo.scale.setScalar(hs);
+    } else {
+      aura.groundHalo.visible = false;
+    }
+  }
+}
+
+function disposeHeroEnchantAura(aura: HeroEnchantAura): void {
+  aura.refs.rightArm.remove(aura.weaponPoints, aura.weaponGlow);
+  aura.refs.root.remove(aura.armorPoints, aura.groundHalo);
+  aura.weaponPoints.geometry.dispose();
+  aura.weaponMat.dispose();
+  aura.weaponGlowMat.dispose();
+  aura.armorPoints.geometry.dispose();
+  aura.armorMat.dispose();
+  aura.groundHaloMat.dispose();
 }
 
 const DAMAGE_COLORS: Record<FloatingDamageType, { normal: string; crit: string; glow: string }> = {
@@ -460,6 +872,8 @@ export class WaypointEngine {
   private fxGroup = new THREE.Group();
 
   private selfHero: HeroModelRefs;
+  private selfAura: HeroEnchantAura;
+  private enchantHaloGeo = new THREE.PlaneGeometry(2.1, 2.1);
   private selfAnim: HeroAnimState = {
     walkPhase: 0,
     actionTimer: 0,
@@ -530,6 +944,7 @@ export class WaypointEngine {
       name: string;
       ghost: boolean;
       moveStyle: HeroMoveStyle;
+      aura: HeroEnchantAura;
       proxy: THREE.Mesh;
     }
   >();
@@ -604,8 +1019,31 @@ export class WaypointEngine {
   private weatherPoints: THREE.Points;
   private weatherPositions: Float32Array;
   private weatherPointsMat: THREE.PointsMaterial;
+  private rainLines: THREE.LineSegments;
+  private rainPositions: Float32Array;
+  private rainMat: THREE.LineBasicMaterial;
+  private wetness = 0;
+  private ripplePool: { mesh: THREE.Mesh; mat: THREE.ShaderMaterial; life: number; maxLife: number; active: boolean }[] = [];
+  private rippleGeo = new THREE.PlaneGeometry(1.6, 1.6);
+  private nextRippleAt = 0;
+  private haloTex: THREE.CanvasTexture | null = null;
+  private torchHalos: { sprite: THREE.Sprite; baseScale: number; phase: number }[] = [];
+  private ambientEmbers: THREE.Points;
+  private ambientEmberPos: Float32Array;
+  private ambientEmberMat: THREE.PointsMaterial;
+  private dungeonMotes: THREE.Points;
+  private dungeonMotePos: Float32Array;
+  private dungeonMoteMat: THREE.PointsMaterial;
+  private townBirdsGroup = new THREE.Group();
+  private townBirds: { root: THREE.Group; wingL: THREE.Mesh; wingR: THREE.Mesh; angle: number; radius: number; height: number; speed: number; phase: number }[] = [];
+  private activeTouchPointers = new Map<number, { x: number; y: number }>();
+  private lastPinchDist = 0;
+  private footstepAccum = 0;
+  private prefersReducedMotion = typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
   private lightningFlash = 0;
   private nextLightningAt = 0;
+  private pendingThunderAt = 0;
+  private pendingThunderIntensity = 0.85;
   private weaponTrailMesh: THREE.Mesh;
   private weaponTrailMat: THREE.MeshBasicMaterial;
   private weaponTrailCoreMesh: THREE.Mesh;
@@ -756,6 +1194,119 @@ export class WaypointEngine {
     this.weatherPoints.frustumCulled = false;
     this.fxGroup.add(this.weatherPoints);
 
+    // Pooled directional slanted rain streaks (zero per-frame allocations)
+    const rCount = 320;
+    this.rainPositions = new Float32Array(rCount * 6);
+    for (let i = 0; i < rCount; i++) {
+      const rx = (Math.random() - 0.5) * 44;
+      const ry = Math.random() * 19;
+      const rz = (Math.random() - 0.5) * 44;
+      const off = i * 6;
+      this.rainPositions[off] = rx;
+      this.rainPositions[off + 1] = ry;
+      this.rainPositions[off + 2] = rz;
+      this.rainPositions[off + 3] = rx - 0.14;
+      this.rainPositions[off + 4] = ry - 0.95;
+      this.rainPositions[off + 5] = rz - 0.05;
+    }
+    const rGeo = new THREE.BufferGeometry();
+    rGeo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
+    this.rainMat = new THREE.LineBasicMaterial({
+      color: 0xaed4ff,
+      transparent: true,
+      opacity: 0.38,
+      depthWrite: false,
+    });
+    this.rainLines = new THREE.LineSegments(rGeo, this.rainMat);
+    this.rainLines.visible = false;
+    this.rainLines.frustumCulled = false;
+    this.fxGroup.add(this.rainLines);
+
+    // Pooled GLSL raindrop & cave-drip ripple rings
+    this.rippleGeo.rotateX(-Math.PI / 2);
+    for (let i = 0; i < 12; i++) {
+      const mat = createRainRippleMaterial(0xcfe8ff);
+      const mesh = new THREE.Mesh(this.rippleGeo, mat);
+      mesh.visible = false;
+      this.fxGroup.add(mesh);
+      this.ripplePool.push({ mesh, mat, life: 0, maxLife: 0.85, active: false });
+    }
+
+    // Soft additive halo glow sprite texture for lanterns & dungeon torches
+    this.haloTex = createSoftHaloTexture();
+
+    // Ambient warm hearth/chimney embers & wisps in towns/homestead
+    const eCount = 72;
+    this.ambientEmberPos = new Float32Array(eCount * 3);
+    for (let i = 0; i < eCount; i++) {
+      this.ambientEmberPos[i * 3] = (Math.random() - 0.5) * 38;
+      this.ambientEmberPos[i * 3 + 1] = 0.6 + Math.random() * 8;
+      this.ambientEmberPos[i * 3 + 2] = (Math.random() - 0.5) * 38;
+    }
+    const eGeo = new THREE.BufferGeometry();
+    eGeo.setAttribute('position', new THREE.BufferAttribute(this.ambientEmberPos, 3));
+    this.ambientEmberMat = new THREE.PointsMaterial({
+      color: 0xffb36b,
+      size: 0.2,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.ambientEmbers = new THREE.Points(eGeo, this.ambientEmberMat);
+    this.ambientEmbers.frustumCulled = false;
+    this.fxGroup.add(this.ambientEmbers);
+
+    // Floating dungeon dust motes & luminescent cavern spores
+    const dCount = 140;
+    this.dungeonMotePos = new Float32Array(dCount * 3);
+    for (let i = 0; i < dCount; i++) {
+      this.dungeonMotePos[i * 3] = (Math.random() - 0.5) * 42;
+      this.dungeonMotePos[i * 3 + 1] = 0.5 + Math.random() * 5.2;
+      this.dungeonMotePos[i * 3 + 2] = (Math.random() - 0.5) * 42;
+    }
+    const dGeo = new THREE.BufferGeometry();
+    dGeo.setAttribute('position', new THREE.BufferAttribute(this.dungeonMotePos, 3));
+    this.dungeonMoteMat = new THREE.PointsMaterial({
+      color: 0xd9e8ff,
+      size: 0.16,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.dungeonMotes = new THREE.Points(dGeo, this.dungeonMoteMat);
+    this.dungeonMotes.visible = false;
+    this.dungeonMotes.frustumCulled = false;
+    this.fxGroup.add(this.dungeonMotes);
+
+    // Small circling flock of low-poly birds soaring above town roofs
+    const birdBodyMat = new THREE.MeshBasicMaterial({ color: 0x202634 });
+    const wingGeo = new THREE.BoxGeometry(0.46, 0.04, 0.2);
+    const bodyGeo = new THREE.ConeGeometry(0.08, 0.34, 4);
+    bodyGeo.rotateX(Math.PI / 2);
+    for (let i = 0; i < 6; i++) {
+      const root = new THREE.Group();
+      const body = new THREE.Mesh(bodyGeo, birdBodyMat);
+      const wingL = new THREE.Mesh(wingGeo, birdBodyMat);
+      wingL.position.set(-0.22, 0, 0);
+      const wingR = new THREE.Mesh(wingGeo, birdBodyMat);
+      wingR.position.set(0.22, 0, 0);
+      root.add(body, wingL, wingR);
+      this.townBirdsGroup.add(root);
+      this.townBirds.push({
+        root,
+        wingL,
+        wingR,
+        angle: (i / 6) * Math.PI * 2,
+        radius: 11 + (i % 3) * 5.2,
+        height: 11.5 + (i % 3) * 2.1,
+        speed: 0.22 + (i % 3) * 0.05,
+        phase: i * 1.17,
+      });
+    }
+    this.fxGroup.add(this.townBirdsGroup);
+
     // Reusable curved Weapon Swing Trail arc + hot inner core flash
     const trailGeo = new THREE.RingGeometry(0.95, 2.35, 24, 1, -Math.PI * 0.48, Math.PI * 0.96);
     this.weaponTrailMat = new THREE.MeshBasicMaterial({
@@ -801,9 +1352,11 @@ export class WaypointEngine {
     this.camTargetX = this.px;
     this.camTargetZ = this.pz;
 
-    // Self hero
+    // Self hero & enchanted gear aura
+    this.enchantHaloGeo.rotateX(-Math.PI / 2);
     this.selfHero = createAdventurerModel('#2b4f8c', this.textures.contactShadow, true);
     this.selfHero.root.position.set(this.px, 0, this.pz);
+    this.selfAura = createHeroEnchantAura(this.selfHero, this.haloTex, this.enchantHaloGeo);
     this.actorsGroup.add(this.selfHero.root);
 
     // Dynamic ground click plane follows hero in overworld
@@ -1178,6 +1731,7 @@ export class WaypointEngine {
     groundMesh.position.set(centerX, 0, centerZ);
     groundMesh.receiveShadow = true;
     group.add(groundMesh);
+    entry.groundMat = groundMat;
 
     // Subtle Highland / Coastal Ridge Stones near map edges
     if (Math.abs(centerX) > OVERWORLD_PLAYABLE_HALF_X - 18 || Math.abs(centerZ) > OVERWORLD_PLAYABLE_HALF_Z - 18) {
@@ -1374,7 +1928,50 @@ export class WaypointEngine {
         const lamp = createTownLantern(this.textures.contactShadow);
         lamp.group.position.set(tc.x + lx, 0, tc.z + lz);
         group.add(lamp.group);
-        entry.lanterns.push({ globeMat: lamp.globeMat, worldX: tc.x + lx, worldZ: tc.z + lz });
+        let halo: THREE.Sprite | undefined;
+        if (this.haloTex) {
+          const haloMat = new THREE.SpriteMaterial({
+            map: this.haloTex,
+            color: 0xffc66e,
+            transparent: true,
+            opacity: 0.22,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending,
+          });
+          halo = new THREE.Sprite(haloMat);
+          halo.position.set(tc.x + lx + 0.35, 3.05, tc.z + lz);
+          halo.scale.set(2.4, 2.4, 1);
+          group.add(halo);
+        }
+        entry.lanterns.push({ globeMat: lamp.globeMat, halo, worldX: tc.x + lx, worldZ: tc.z + lz });
+      }
+
+      // Gently fluttering town heraldic banners along central avenue
+      const bannerColors = [0x9f2c2c, 0x26548a, 0xb8862b];
+      const bannerSpots: [number, number, number][] = [
+        [-4.9, 2.4, 0],
+        [4.9, 2.4, 1],
+      ];
+      for (const [bx, bz, cIdx] of bannerSpots) {
+        const pole = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.055, 0.075, 4.4, 6),
+          new THREE.MeshStandardMaterial({ color: 0x3b3026, roughness: 0.8 }),
+        );
+        pole.position.set(tc.x + bx, 2.2, tc.z + bz);
+        const flagGeo = new THREE.PlaneGeometry(1.1, 1.85, 3, 4);
+        flagGeo.translate(0.55, 0, 0);
+        const flag = new THREE.Mesh(
+          flagGeo,
+          new THREE.MeshStandardMaterial({
+            color: bannerColors[(cIdx + Math.abs(cx + cz)) % bannerColors.length],
+            roughness: 0.85,
+            side: THREE.DoubleSide,
+          }),
+        );
+        flag.position.set(tc.x + bx, 3.45, tc.z + bz);
+        flag.castShadow = !this.isSoftwareGl;
+        group.add(pole, flag);
+        entry.animatedProps.push({ obj: flag, kind: 'BANNER' });
       }
 
       // Perimeter ornamental trees around town edge
@@ -1809,8 +2406,8 @@ export class WaypointEngine {
     this.townGroup.remove(entry.group);
     const disposedMats = new Set<THREE.Material>();
     entry.group.traverse((obj) => {
-      if (obj instanceof THREE.Mesh || obj instanceof THREE.Points || obj instanceof THREE.InstancedMesh) {
-        if (obj.geometry && !this.sharedPropsSet.has(obj.geometry)) {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Points || obj instanceof THREE.InstancedMesh || obj instanceof THREE.Sprite) {
+        if (!(obj instanceof THREE.Sprite) && obj.geometry && !this.sharedPropsSet.has(obj.geometry)) {
           obj.geometry.dispose();
         }
         const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
@@ -1871,6 +2468,10 @@ export class WaypointEngine {
       this.dungeonGroup.remove(this.dungeonGroup.children[0]);
     }
     this.torchLights = [];
+    for (const th of this.torchHalos) {
+      (th.sprite.material as THREE.SpriteMaterial).dispose();
+    }
+    this.torchHalos = [];
     this.descendPortalMesh = null;
     this.chestVisuals.clear();
     this.trapVisuals.clear();
@@ -1962,6 +2563,21 @@ export class WaypointEngine {
       flame.position.set(t.x, 1.28, t.z);
       flame.name = 'torch_flame';
       this.dungeonGroup.add(bowl, flame);
+      if (this.haloTex) {
+        const haloMat = new THREE.SpriteMaterial({
+          map: this.haloTex,
+          color: theme.torchHex,
+          transparent: true,
+          opacity: 0.46,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+        });
+        const sprite = new THREE.Sprite(haloMat);
+        sprite.position.set(t.x, 1.38, t.z);
+        sprite.scale.set(2.8, 2.8, 1);
+        this.dungeonGroup.add(sprite);
+        this.torchHalos.push({ sprite, baseScale: 2.8, phase: idx * 1.37 });
+      }
       if (idx < 6) {
         const pl = new THREE.PointLight(theme.torchHex, 14, 18, 1.8);
         pl.position.set(t.x, 2.2, t.z);
@@ -2087,6 +2703,17 @@ export class WaypointEngine {
     this.townGroup.visible = isTown;
     this.homesteadGroup.visible = isHomestead;
     this.dungeonGroup.visible = zone === 'DUNGEON';
+    const outdoors = isTown || isHomestead;
+    this.ambientEmbers.visible = outdoors;
+    this.townBirdsGroup.visible = isTown;
+    this.dungeonMotes.visible = zone === 'DUNGEON';
+    const isRainOrStorm = this.weatherState.kind === 'RAIN' || this.weatherState.kind === 'STORM';
+    this.rainLines.visible = outdoors && isRainOrStorm;
+    this.weatherPoints.visible = outdoors && this.weatherState.kind === 'SNOW';
+    if (zone === 'DUNGEON') {
+      this.dungeonMoteMat.color.setHex(this.dungeonLayout?.themeColors.torchHex ?? 0x9ecaff);
+      this.wetness = 0;
+    }
 
     if (isTown || isHomestead) {
       this.applyTownLighting(this.elapsed);
@@ -2154,56 +2781,85 @@ export class WaypointEngine {
           : this.timeMode === 'NIGHT'
             ? 0.78
             : this.dayPhase;
-    // nightFactor: 0 = bright day, 0.5 = warm dusk, 1 = crisp moonlit night
+    // dawnBell: warm apricot sunrise, duskBell: amber sunset, nightAmt: crisp moonlit night
+    const dawnBell = Math.exp(-Math.pow((t - 0.94) / 0.08, 2)) + Math.exp(-Math.pow((t + 0.06) / 0.08, 2));
     const duskBell = Math.exp(-Math.pow((t - 0.5) / 0.16, 2));
     const nightAmt = t < 0.28 || t > 0.96 ? 0 : t >= 0.62 && t <= 0.88 ? 1 : t < 0.62 ? (t - 0.28) / 0.34 : (0.96 - t) / 0.08;
 
     const skyDay = new THREE.Color(0xc2dcf2);
+    const skyDawn = new THREE.Color(0xf4b998);
     const skyDusk = new THREE.Color(0xe5a173);
     const skyNight = new THREE.Color(0x162138);
-    const bg = skyDay.clone().lerp(skyNight, nightAmt).lerp(skyDusk, duskBell * 0.65);
+    const bg = skyDay
+      .clone()
+      .lerp(skyNight, nightAmt)
+      .lerp(skyDusk, duskBell * 0.65)
+      .lerp(skyDawn, Math.min(1, dawnBell) * 0.55);
 
     const wKind = this.weatherState.kind;
     if (wKind === 'OVERCAST') bg.lerp(new THREE.Color(0x6e7b8b), 0.45);
-    else if (wKind === 'RAIN') bg.lerp(new THREE.Color(0x475a70), 0.6);
-    else if (wKind === 'STORM') bg.lerp(new THREE.Color(0x1e293b), 0.78);
+    else if (wKind === 'RAIN') bg.lerp(new THREE.Color(0x475a70), 0.62);
+    else if (wKind === 'STORM') bg.lerp(new THREE.Color(0x1b2638), 0.8);
     else if (wKind === 'SNOW') bg.lerp(new THREE.Color(0xbcd0e0), 0.52);
 
-    if (this.lightningFlash > 0.02) {
-      bg.lerp(new THREE.Color(0xe2e8f0), Math.min(0.85, this.lightningFlash * 0.7));
+    const flashScale = this.prefersReducedMotion ? 0.32 : 1.0;
+    const flash = this.lightningFlash * flashScale;
+    if (flash > 0.02) {
+      bg.lerp(new THREE.Color(0xe2e8f0), Math.min(0.85, flash * 0.72));
     }
 
     this.scene.background = bg;
-    const fogFar = wKind === 'STORM' ? 52 : wKind === 'RAIN' || wKind === 'SNOW' ? 62 : 86;
-    this.scene.fog = new THREE.Fog(bg.getHex(), wKind === 'STORM' ? 20 : 34, fogFar);
+    const fogNear = wKind === 'STORM' ? 18 : wKind === 'RAIN' ? 24 : wKind === 'SNOW' ? 22 : 34;
+    const fogFar = wKind === 'STORM' ? 50 : wKind === 'RAIN' || wKind === 'SNOW' ? 60 : 86;
+    this.scene.fog = new THREE.Fog(bg.getHex(), fogNear, fogFar);
 
     const hemiDay = new THREE.Color(0x9acbf5);
     const hemiNight = new THREE.Color(0x3a517d);
-    this.hemiLight.color.copy(hemiDay).lerp(hemiNight, nightAmt);
+    this.hemiLight.color.copy(hemiDay).lerp(hemiNight, nightAmt).lerp(skyDawn, Math.min(1, dawnBell) * 0.25);
     this.hemiLight.groundColor.setHex(0x6b543b).lerp(new THREE.Color(0x1e2230), nightAmt);
-    const weatherDim = wKind === 'STORM' ? 0.62 : wKind === 'RAIN' ? 0.78 : wKind === 'OVERCAST' ? 0.86 : 1.0;
-    this.hemiLight.intensity = THREE.MathUtils.lerp(0.92, 0.46, nightAmt) * weatherDim + this.lightningFlash * 0.9;
+    const weatherDim = wKind === 'STORM' ? 0.58 : wKind === 'RAIN' ? 0.76 : wKind === 'OVERCAST' ? 0.86 : 1.0;
+    this.hemiLight.intensity = THREE.MathUtils.lerp(0.92, 0.46, nightAmt) * weatherDim + flash * 0.9;
 
     const sunDay = new THREE.Color(0xffe4b3);
+    const sunDawn = new THREE.Color(0xffbe8a);
     const sunDusk = new THREE.Color(0xff9f5a);
     const sunNight = new THREE.Color(0x9bb8f0);
-    this.sunLight.color.copy(sunDay).lerp(sunNight, nightAmt).lerp(sunDusk, duskBell * 0.6);
-    this.sunLight.intensity = THREE.MathUtils.lerp(1.85, 0.68, nightAmt) * weatherDim + this.lightningFlash * 1.8;
+    this.sunLight.color
+      .copy(sunDay)
+      .lerp(sunNight, nightAmt)
+      .lerp(sunDusk, duskBell * 0.6)
+      .lerp(sunDawn, Math.min(1, dawnBell) * 0.5);
+    this.sunLight.intensity = THREE.MathUtils.lerp(1.85, 0.68, nightAmt) * weatherDim + flash * 1.9;
 
-    const lampGlow = Math.max(nightAmt, duskBell * 0.78, wKind === 'STORM' ? 0.8 : 0);
+    // Wet-ground specular shimmer modulated smoothly across visible town chunks
+    const targetRough = THREE.MathUtils.lerp(0.94, 0.42, this.wetness);
+    const targetMetal = THREE.MathUtils.lerp(0.0, 0.16, this.wetness);
+
+    const lampGlow = Math.max(nightAmt, duskBell * 0.82, Math.min(1, dawnBell) * 0.45, wKind === 'STORM' ? 0.85 : wKind === 'RAIN' ? 0.42 : 0);
     const nearLanterns: { distSq: number; x: number; z: number }[] = [];
     for (const chunk of this.loadedChunks.values()) {
+      if (chunk.groundMat) {
+        chunk.groundMat.roughness = targetRough;
+        chunk.groundMat.metalness = targetMetal;
+      }
       for (const l of chunk.lanterns) {
-        l.globeMat.emissiveIntensity = 0.25 + lampGlow * 1.45;
+        const flicker = 0.92 + Math.sin(elapsed * 5.2 + l.worldX) * 0.08 + Math.sin(elapsed * 11.7 + l.worldZ) * 0.04;
+        l.globeMat.emissiveIntensity = (0.28 + lampGlow * 1.55) * flicker;
+        if (l.halo) {
+          const hm = l.halo.material as THREE.SpriteMaterial;
+          hm.opacity = Math.min(0.75, (0.06 + lampGlow * 0.52) * flicker);
+          const s = (2.1 + lampGlow * 1.45) * (0.96 + flicker * 0.05);
+          l.halo.scale.set(s, s, 1);
+        }
         const dSq = (l.worldX - this.px) ** 2 + (l.worldZ - this.pz) ** 2;
         if (dSq <= 45 * 45) {
           nearLanterns.push({ distSq: dSq, x: l.worldX, z: l.worldZ });
         }
       }
       if (chunk.firefliesMesh) {
-        chunk.firefliesMesh.visible = this.zone === 'TOWN' && lampGlow > 0.2 && wKind !== 'STORM';
+        chunk.firefliesMesh.visible = this.zone === 'TOWN' && lampGlow > 0.18 && wKind !== 'STORM';
         const mat = chunk.firefliesMesh.material as THREE.PointsMaterial;
-        mat.opacity = Math.min(0.85, lampGlow * 0.9);
+        mat.opacity = Math.min(0.88, lampGlow * (0.72 + Math.sin(elapsed * 2.4) * 0.16));
       }
     }
     nearLanterns.sort((a, b) => a.distSq - b.distSq);
@@ -2211,7 +2867,7 @@ export class WaypointEngine {
       const target = nearLanterns[i];
       if (target && lampGlow > 0.05) {
         pl.position.set(target.x + 0.4, 3.0, target.z);
-        pl.intensity = lampGlow * (11 + Math.sin(elapsed * 5.2 + target.x) * 1.1);
+        pl.intensity = lampGlow * (11.5 + Math.sin(elapsed * 5.2 + target.x) * 1.25);
       } else {
         pl.intensity = 0;
       }
@@ -2222,20 +2878,19 @@ export class WaypointEngine {
     this.weatherState = weather;
     const isRainOrStorm = weather.kind === 'RAIN' || weather.kind === 'STORM';
     const isSnow = weather.kind === 'SNOW';
-    const active = (isRainOrStorm || isSnow) && this.zone !== 'DUNGEON';
-    this.weatherPoints.visible = active;
+    const outdoors = this.zone !== 'DUNGEON';
+    this.weatherPoints.visible = isSnow && outdoors;
+    this.rainLines.visible = isRainOrStorm && outdoors;
     if (isSnow) {
-      this.weatherPointsMat.color.setHex(0xe0f2fe);
-      this.weatherPointsMat.size = 0.26;
-      this.weatherPointsMat.opacity = 0.78;
+      this.weatherPointsMat.color.setHex(0xe8f4ff);
+      this.weatherPointsMat.size = 0.28;
+      this.weatherPointsMat.opacity = 0.82;
     } else if (weather.kind === 'STORM') {
-      this.weatherPointsMat.color.setHex(0x93c5fd);
-      this.weatherPointsMat.size = 0.24;
-      this.weatherPointsMat.opacity = 0.72;
+      this.rainMat.color.setHex(0xc4dcff);
+      this.rainMat.opacity = 0.56;
     } else {
-      this.weatherPointsMat.color.setHex(0x7dd3fc);
-      this.weatherPointsMat.size = 0.19;
-      this.weatherPointsMat.opacity = 0.54;
+      this.rainMat.color.setHex(0x9ecaff);
+      this.rainMat.opacity = 0.36;
     }
     if (this.zone === 'TOWN' || this.zone === 'HOMESTEAD') {
       this.applyTownLighting(this.elapsed);
@@ -2386,6 +3041,7 @@ export class WaypointEngine {
   public setSelfGearVisual(vis: GearVisual): void {
     if (vis.moveStyle) this.selfMoveStyle = vis.moveStyle;
     applyHeroGearVisual(this.selfHero, vis);
+    applyHeroEnchantVisual(this.selfAura, vis);
   }
 
   public setMovementAndCameraConfig(cfg: {
@@ -2860,6 +3516,7 @@ export class WaypointEngine {
           name: p.name,
           ghost: p.ghostMode,
           moveStyle: p.gearVisual?.moveStyle || 'HEROIC_STRIDE',
+          aura: createHeroEnchantAura(refs, this.haloTex, this.enchantHaloGeo),
           proxy,
         };
         this.remoteHeroes.set(p.id, entry);
@@ -2878,6 +3535,7 @@ export class WaypointEngine {
       }
       if (p.gearVisual) {
         applyHeroGearVisual(entry.refs, p.gearVisual);
+        applyHeroEnchantVisual(entry.aura, p.gearVisual);
       }
       entry.proxy.userData = {
         label: p.ghostMode ? `${p.name} (Spirit — Click to Revive)` : `${p.name} · ${p.title}`,
@@ -2890,6 +3548,7 @@ export class WaypointEngine {
     }
     for (const [id, entry] of this.remoteHeroes.entries()) {
       if (!ids.has(id)) {
+        disposeHeroEnchantAura(entry.aura);
         this.actorsGroup.remove(entry.refs.root, entry.proxy);
         this.remoteHeroes.delete(id);
       }
@@ -3895,8 +4554,92 @@ export class WaypointEngine {
     this.pointerNdc.y = -((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
   }
 
+  /** Mobile action-arc primary attack: strikes engaged enemy or approaches nearest visible foe. */
+  public triggerMobileAttack(): boolean {
+    if (this.titleMode) return false;
+    let targetId = this.engagedEnemyId;
+    let targetPos: { x: number; z: number } | null = null;
+    if (targetId) {
+      const ev = this.enemyVisuals.get(targetId);
+      if (ev && ev.model.root.visible) {
+        targetPos = { x: ev.targetX, z: ev.targetZ };
+      } else {
+        targetId = null;
+      }
+    }
+    if (!targetId) {
+      let bestDist = Infinity;
+      for (const [id, ev] of this.enemyVisuals.entries()) {
+        if (!ev.model.root.visible) continue;
+        const d = Math.hypot(ev.targetX - this.px, ev.targetZ - this.pz);
+        if (d < bestDist && d <= 20) {
+          bestDist = d;
+          targetId = id;
+          targetPos = { x: ev.targetX, z: ev.targetZ };
+        }
+      }
+    }
+    if (!targetId || !targetPos) return false;
+    this.engagedEnemyId = targetId;
+    this.callbacks.onSelectEnemy(targetId);
+    const dist = Math.hypot(targetPos.x - this.px, targetPos.z - this.pz);
+    if (dist <= 2.9) {
+      this.callbacks.onAutoSwing(targetId);
+    } else {
+      this.pendingInteract = {
+        proxy: this.groundClickPlane,
+        kind: 'ENEMY',
+        id: targetId,
+        label: 'Attack',
+        x: targetPos.x,
+        z: targetPos.z,
+      };
+      this.moveTarget = { x: targetPos.x, z: targetPos.z };
+      this.placeMoveMarker(targetPos.x, targetPos.z);
+    }
+    return true;
+  }
+
+  /** Mobile action-arc interact: activates nearest loot, chest, NPC, station, or portal within reach. */
+  public triggerMobileInteract(): boolean {
+    if (this.titleMode) return false;
+    const clickables = this.getClickables().filter((c) => c.kind !== 'ENEMY');
+    let best: ClickableEntry | null = null;
+    let bestDist = Infinity;
+    for (const c of clickables) {
+      const d = Math.hypot(c.x - this.px, c.z - this.pz);
+      if (d < bestDist && d <= 5.5) {
+        bestDist = d;
+        best = c;
+      }
+    }
+    if (!best) return false;
+    if (bestDist <= 3.35) {
+      this.executeInteraction(best);
+    } else {
+      this.pendingInteract = best;
+      this.moveTarget = { x: best.x, z: best.z };
+      this.placeMoveMarker(best.x, best.z);
+    }
+    return true;
+  }
+
+  /** Programmatic smooth camera zoom helper for touch buttons or pinch gestures. */
+  public zoomBy(delta: number): void {
+    this.camDist = THREE.MathUtils.clamp(this.camDist + delta, 11, 32);
+  }
+
   private handlePointerDown = (e: PointerEvent): void => {
     if (this.titleMode) return;
+    if (e.pointerType === 'touch') {
+      this.activeTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.activeTouchPointers.size === 2) {
+        const pts = Array.from(this.activeTouchPointers.values());
+        this.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        this.lmbHeld = false;
+        return;
+      }
+    }
     if (e.button === 1) {
       this.draggingCam = true;
       this.lastDragX = e.clientX;
@@ -3957,6 +4700,18 @@ export class WaypointEngine {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch' && this.activeTouchPointers.has(e.pointerId)) {
+      this.activeTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (this.activeTouchPointers.size === 2) {
+        const pts = Array.from(this.activeTouchPointers.values());
+        const d = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        if (this.lastPinchDist > 0) {
+          this.camDist = THREE.MathUtils.clamp(this.camDist - (d - this.lastPinchDist) * 0.045, 11, 32);
+        }
+        this.lastPinchDist = d;
+        return;
+      }
+    }
     if (this.draggingCam) {
       const dx = e.clientX - this.lastDragX;
       this.lastDragX = e.clientX;
@@ -3994,6 +4749,10 @@ export class WaypointEngine {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') {
+      this.activeTouchPointers.delete(e.pointerId);
+      if (this.activeTouchPointers.size < 2) this.lastPinchDist = 0;
+    }
     if (e.button === 1) this.draggingCam = false;
     if (e.button === 0) this.lmbHeld = false;
     if (e.button === 2) this.rmbHeld = false;
@@ -4034,9 +4793,11 @@ export class WaypointEngine {
 
   private bindEvents(): void {
     const el = this.renderer.domElement;
+    el.style.touchAction = 'none';
     el.addEventListener('pointerdown', this.handlePointerDown);
     window.addEventListener('pointermove', this.handlePointerMove);
     window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('pointercancel', this.handlePointerUp);
     el.addEventListener('wheel', this.handleWheel, { passive: false });
     el.addEventListener('contextmenu', this.handleContextMenu);
     window.addEventListener('keydown', this.handleKeyDown);
@@ -4204,6 +4965,22 @@ export class WaypointEngine {
       }
     }
 
+    // Surface-aware rhythmic footstep foley synced to actual travel distance
+    if (moving && !this.titleMode && !this.ghostMode) {
+      this.footstepAccum += speed * dt;
+      if (this.footstepAccum >= 1.9) {
+        this.footstepAccum = 0;
+        let surface: 'STONE' | 'GRASS' | 'WOOD' | 'DUNGEON' | 'WET' = 'STONE';
+        if (this.zone === 'DUNGEON') surface = 'DUNGEON';
+        else if (this.wetness > 0.35) surface = 'WET';
+        else if (this.zone === 'HOMESTEAD') surface = 'WOOD';
+        else if (Math.abs(this.px) > 12 || Math.abs(this.pz) > 12) surface = 'GRASS';
+        this.callbacks.onFootstep?.(surface);
+      }
+    } else if (!moving) {
+      this.footstepAccum = Math.min(this.footstepAccum, 1.1);
+    }
+
     // Stream open-world chunks and keep ground click plane & visibility updated as player moves
     if (this.zone === 'TOWN') {
       this.groundClickPlane.position.set(this.px, getOverworldGroundHeight(this.px, this.pz) + 0.02, this.pz);
@@ -4252,6 +5029,7 @@ export class WaypointEngine {
     this.selfHero.root.position.set(this.px, this.groundYAt(this.px, this.pz), this.pz);
     this.selfHero.root.rotation.y = this.protY;
     this.animateHeroRig(this.selfHero, this.selfAnim, moving, this.ghostMode, dt, this.selfMoveStyle);
+    updateHeroEnchantAura(this.selfAura, this.elapsed, this.ghostMode);
     this.emitHeroActionTrails(this.selfHero.root, this.selfAnim, dt);
 
     // Town NPCs, Town Wildlife & Practice Dummy Springs within view distance
@@ -4343,6 +5121,7 @@ export class WaypointEngine {
       rh.proxy.visible = visNow;
       if (visNow) {
         this.animateHeroRig(rh.refs, rh.anim, distMoved > 0.04, rh.ghost, dt, rh.moveStyle);
+        updateHeroEnchantAura(rh.aura, this.elapsed, rh.ghost);
         this.emitHeroActionTrails(rh.refs.root, rh.anim, dt);
       }
     }
@@ -4401,6 +5180,11 @@ export class WaypointEngine {
             prop.obj.rotation.z = Math.sin(this.elapsed * 2.1) * 0.085;
           } else if (prop.kind === 'BEACON') {
             prop.obj.rotation.y += dt * 1.35;
+          } else if (prop.kind === 'BANNER') {
+            const windAmp = this.weatherState.kind === 'STORM' ? 0.28 : this.weatherState.kind === 'RAIN' ? 0.18 : 0.1;
+            const scaleM = this.prefersReducedMotion ? 0.35 : 1.0;
+            prop.obj.rotation.y = Math.sin(this.elapsed * 3.2 + prop.obj.position.x * 0.4) * windAmp * scaleM;
+            prop.obj.rotation.z = Math.sin(this.elapsed * 2.4 + prop.obj.position.z * 0.5) * windAmp * 0.45 * scaleM;
           }
         }
       }
@@ -4432,31 +5216,53 @@ export class WaypointEngine {
     this.torchLights.forEach((pl, i) => {
       pl.intensity = 13 + Math.sin(this.elapsed * 7.5 + i * 2.1) * 2.4;
     });
+    if (this.zone === 'DUNGEON') {
+      for (const th of this.torchHalos) {
+        const flick = 0.9 + Math.sin(this.elapsed * 7.2 + th.phase) * 0.11 + Math.sin(this.elapsed * 13.4 + th.phase) * 0.05;
+        const s = th.baseScale * flick;
+        th.sprite.scale.set(s, s, 1);
+        (th.sprite.material as THREE.SpriteMaterial).opacity = 0.36 + (flick - 0.85) * 0.85;
+      }
+    }
     if (this.hasActiveWater) {
       this.textures.water.offset.x += dt * 0.04;
       this.textures.water.offset.y += dt * 0.02;
     }
 
-    // Town / Homestead day-night cycle, storm lightning & pooled weather particles
+    // Town / Homestead day-night cycle, storm lightning, wetness, delayed thunder & living ambience
     if (this.zone === 'TOWN' || this.zone === 'HOMESTEAD') {
       if (this.timeMode === 'AUTO') {
         this.dayPhase = (this.dayPhase + dt / 180) % 1;
       }
+      const isWetWeather = this.weatherState.kind === 'RAIN' || this.weatherState.kind === 'STORM';
+      this.wetness = THREE.MathUtils.clamp(
+        this.wetness + (isWetWeather ? dt * (this.weatherState.kind === 'STORM' ? 0.24 : 0.14) : -dt * 0.065),
+        0,
+        1,
+      );
       if (this.weatherState.kind === 'STORM') {
         if (this.elapsed >= this.nextLightningAt) {
-          this.nextLightningAt = this.elapsed + 5.5 + Math.random() * 8.5;
+          this.nextLightningAt = this.elapsed + 6.0 + Math.random() * 9.0;
           this.lightningFlash = 1.0;
-          this.callbacks.onWeatherLightning?.();
+          // Realistic delayed thunder roll after flash
+          this.pendingThunderAt = this.elapsed + 0.38 + Math.random() * 1.15;
+          this.pendingThunderIntensity = 0.55 + Math.random() * 0.45;
         }
       }
-      this.lightningFlash = Math.max(0, this.lightningFlash - dt * 3.8);
+      if (this.pendingThunderAt > 0 && this.elapsed >= this.pendingThunderAt) {
+        this.pendingThunderAt = 0;
+        this.callbacks.onWeatherLightning?.(this.pendingThunderIntensity);
+      }
+      this.lightningFlash = Math.max(0, this.lightningFlash - dt * 3.4);
       this.applyTownLighting(this.elapsed);
       if (this.zone === 'TOWN') {
         for (const chunk of this.loadedChunks.values()) {
           if (chunk.firefliesMesh && chunk.firefliesMesh.visible) {
             const pos = chunk.firefliesMesh.geometry.attributes.position as THREE.BufferAttribute;
             for (let i = 0; i < pos.count; i++) {
+              const x = pos.getX(i);
               const y = pos.getY(i);
+              pos.setX(i, x + Math.sin(this.elapsed * 0.9 + i * 1.7) * dt * 0.4);
               pos.setY(i, 0.8 + ((y - 0.8 + Math.sin(this.elapsed * 1.4 + i) * dt * 0.45 + 3.2) % 3.2));
             }
             pos.needsUpdate = true;
@@ -4465,16 +5271,39 @@ export class WaypointEngine {
       }
     }
 
+    // Slanted directional rain streaks
+    if (this.rainLines.visible) {
+      const arr = this.rainPositions;
+      const isStorm = this.weatherState.kind === 'STORM';
+      const fallSpeed = isStorm ? 26 : 19;
+      const windX = isStorm ? 6.2 : 2.6;
+      const streakLen = isStorm ? 1.35 : 0.95;
+      const streakDx = isStorm ? -0.34 : -0.14;
+      const py = this.groundYAt(this.px, this.pz);
+      for (let i = 0; i < arr.length; i += 6) {
+        arr[i] += windX * dt;
+        arr[i + 1] -= fallSpeed * dt;
+        if (arr[i + 1] < py) {
+          arr[i] = this.px + (Math.random() - 0.5) * 44;
+          arr[i + 1] = py + 15 + Math.random() * 5;
+          arr[i + 2] = this.pz + (Math.random() - 0.5) * 44;
+        }
+        arr[i + 3] = arr[i] + streakDx;
+        arr[i + 4] = arr[i + 1] - streakLen;
+        arr[i + 5] = arr[i + 2] - 0.05;
+      }
+      (this.rainLines.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    }
+
+    // Swirling snow flurries
     if (this.weatherPoints.visible) {
       const posAttr = this.weatherPoints.geometry.attributes.position as THREE.BufferAttribute;
       const arr = this.weatherPositions;
-      const isSnow = this.weatherState.kind === 'SNOW';
-      const fallSpeed = isSnow ? 3.8 : this.weatherState.kind === 'STORM' ? 21 : 15;
-      const windX = isSnow ? 1.4 : this.weatherState.kind === 'STORM' ? 4.2 : 1.8;
       const py = this.groundYAt(this.px, this.pz);
       for (let i = 0; i < arr.length; i += 3) {
-        arr[i] += windX * dt + (isSnow ? Math.sin(this.elapsed * 2 + i) * dt * 0.8 : 0);
-        arr[i + 1] -= fallSpeed * dt;
+        arr[i] += (1.35 + Math.sin(this.elapsed * 1.9 + i * 0.37) * 0.95) * dt;
+        arr[i + 1] -= 3.6 * dt;
+        arr[i + 2] += Math.cos(this.elapsed * 1.5 + i * 0.41) * 0.55 * dt;
         if (arr[i + 1] < py) {
           arr[i] = this.px + (Math.random() - 0.5) * 44;
           arr[i + 1] = py + 15 + Math.random() * 5;
@@ -4482,6 +5311,98 @@ export class WaypointEngine {
         }
       }
       posAttr.needsUpdate = true;
+    }
+
+    // Pooled GLSL raindrop ripples outdoors & damp cave drip ripples inside dungeons
+    const wantsRipples = (this.zone !== 'DUNGEON' && this.wetness > 0.22) || this.zone === 'DUNGEON';
+    if (wantsRipples && this.elapsed >= this.nextRippleAt) {
+      const slot = this.ripplePool.find((r) => !r.active);
+      if (slot) {
+        const isDrip = this.zone === 'DUNGEON';
+        const rx = this.px + (Math.random() - 0.5) * (isDrip ? 18 : 22);
+        const rz = this.pz + (Math.random() - 0.5) * (isDrip ? 18 : 22);
+        const ry = this.groundYAt(rx, rz) + 0.05;
+        slot.active = true;
+        slot.life = 0;
+        slot.maxLife = isDrip ? 1.15 : 0.72 + Math.random() * 0.28;
+        slot.mesh.position.set(rx, ry, rz);
+        const s = isDrip ? 0.9 : 0.7 + Math.random() * 0.55;
+        slot.mesh.scale.setScalar(s);
+        slot.mat.uniforms.uColor.value.setHex(isDrip ? 0x8cc8f8 : 0xd8eeff);
+        slot.mat.uniforms.uOpacity.value = isDrip ? 0.34 : 0.45 * this.wetness;
+        slot.mesh.visible = true;
+      }
+      this.nextRippleAt =
+        this.elapsed +
+        (this.zone === 'DUNGEON'
+          ? 1.1 + Math.random() * 1.4
+          : this.weatherState.kind === 'STORM'
+            ? 0.09
+            : 0.17);
+    }
+    for (const r of this.ripplePool) {
+      if (!r.active) continue;
+      r.life += dt;
+      if (r.life >= r.maxLife) {
+        r.active = false;
+        r.mesh.visible = false;
+      } else {
+        r.mat.uniforms.uProgress.value = r.life / r.maxLife;
+      }
+    }
+
+    // Rising ambient hearth/chimney embers outdoors
+    if (this.ambientEmbers.visible) {
+      const arr = this.ambientEmberPos;
+      const py = this.groundYAt(this.px, this.pz);
+      for (let i = 0; i < arr.length; i += 3) {
+        arr[i] += Math.sin(this.elapsed * 1.1 + i) * 0.45 * dt + (this.weatherState.kind === 'STORM' ? 1.8 * dt : 0.25 * dt);
+        arr[i + 1] += (0.85 + (i % 5) * 0.18) * dt;
+        if (arr[i + 1] > py + 11) {
+          arr[i] = this.px + (Math.random() - 0.5) * 34;
+          arr[i + 1] = py + 0.6 + Math.random() * 1.8;
+          arr[i + 2] = this.pz + (Math.random() - 0.5) * 34;
+        }
+      }
+      (this.ambientEmbers.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      this.ambientEmberMat.opacity = this.weatherState.kind === 'RAIN' || this.weatherState.kind === 'STORM' ? 0.16 : 0.36;
+    }
+
+    // Floating dungeon dust motes & luminescent spores
+    if (this.dungeonMotes.visible) {
+      const arr = this.dungeonMotePos;
+      for (let i = 0; i < arr.length; i += 3) {
+        arr[i] += Math.sin(this.elapsed * 0.55 + i * 0.7) * 0.28 * dt;
+        arr[i + 1] += (0.22 + Math.sin(this.elapsed * 0.9 + i) * 0.18) * dt;
+        arr[i + 2] += Math.cos(this.elapsed * 0.5 + i * 0.6) * 0.28 * dt;
+        if (arr[i + 1] > 5.8 || Math.hypot(arr[i] - this.px, arr[i + 2] - this.pz) > 24) {
+          arr[i] = this.px + (Math.random() - 0.5) * 36;
+          arr[i + 1] = 0.4 + Math.random() * 1.6;
+          arr[i + 2] = this.pz + (Math.random() - 0.5) * 36;
+        }
+      }
+      (this.dungeonMotes.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    }
+
+    // Circling town silhouette birds during clear/overcast daytime
+    if (this.zone === 'TOWN') {
+      const dayPhase = this.getDayPhase();
+      const showBirds = dayPhase !== 'NIGHT' && this.weatherState.kind !== 'STORM' && this.weatherState.kind !== 'RAIN';
+      this.townBirdsGroup.visible = showBirds;
+      if (showBirds) {
+        for (const b of this.townBirds) {
+          b.angle += b.speed * dt;
+          const bx = this.px + Math.cos(b.angle) * b.radius;
+          const bz = this.pz + Math.sin(b.angle) * b.radius;
+          b.root.position.set(bx, b.height + Math.sin(this.elapsed * 1.2 + b.phase) * 0.8, bz);
+          b.root.rotation.y = -b.angle;
+          const flap = Math.sin(this.elapsed * 7.8 + b.phase) * 0.55;
+          b.wingL.rotation.z = flap;
+          b.wingR.rotation.z = -flap;
+        }
+      }
+    } else {
+      this.townBirdsGroup.visible = false;
     }
 
     // Move marker fade
@@ -5259,6 +6180,7 @@ export class WaypointEngine {
     el.removeEventListener('pointerdown', this.handlePointerDown);
     window.removeEventListener('pointermove', this.handlePointerMove);
     window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('pointercancel', this.handlePointerUp);
     el.removeEventListener('wheel', this.handleWheel);
     el.removeEventListener('contextmenu', this.handleContextMenu);
     window.removeEventListener('keydown', this.handleKeyDown);
@@ -5285,6 +6207,22 @@ export class WaypointEngine {
       bl.particlesMat.dispose();
     }
     this.blasts = [];
+    for (const r of this.ripplePool) r.mat.dispose();
+    this.ripplePool = [];
+    this.rippleGeo.dispose();
+    disposeHeroEnchantAura(this.selfAura);
+    for (const rh of this.remoteHeroes.values()) disposeHeroEnchantAura(rh.aura);
+    this.enchantHaloGeo.dispose();
+    this.haloTex?.dispose();
+    this.haloTex = null;
+    for (const th of this.torchHalos) (th.sprite.material as THREE.SpriteMaterial).dispose();
+    this.torchHalos = [];
+    this.rainLines.geometry.dispose();
+    this.rainMat.dispose();
+    this.ambientEmbers.geometry.dispose();
+    this.ambientEmberMat.dispose();
+    this.dungeonMotes.geometry.dispose();
+    this.dungeonMoteMat.dispose();
     for (const entry of Array.from(this.loadedChunks.values())) {
       this.unloadChunk(entry);
     }
