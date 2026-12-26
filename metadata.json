@@ -1,5 +1,5 @@
 {
-  "name": "Shardwalk: Britannia",
+  "name": "Waypoint: Britannia",
   "description": "A 3D isometric cooperative ARPG featuring tenths-based 18-skill progression, lock-mode cap swapping, real-time WebSocket dungeons, crafting, taming, and cloud saves.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

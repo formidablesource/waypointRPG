@@ -1,4 +1,5 @@
 import http from 'http';
+import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import express from 'express';
@@ -94,6 +95,8 @@ interface RoomState {
   marketListings: MarketListing[];
   marketHistory: MarketSaleRecord[];
   marketEscrowBySeller: Map<string, number>;
+  sellerKeyByPlayerId: Map<string, string>;
+  listingSellerKeys: Map<string, string>;
   lastTickAt: number;
   minionSeq: number;
 }
@@ -275,6 +278,8 @@ function getOrCreateRoom(rawId: string): RoomState {
     marketListings: [],
     marketHistory: [],
     marketEscrowBySeller: new Map(),
+    sellerKeyByPlayerId: new Map(),
+    listingSellerKeys: new Map(),
     lastTickAt: Date.now(),
     minionSeq: 1,
   };
@@ -1145,7 +1150,9 @@ async function startServer() {
     ws.on('message', (raw) => {
       let msg: ClientToServerMsg;
       try {
-        msg = JSON.parse(raw.toString()) as ClientToServerMsg;
+        const parsed = JSON.parse(raw.toString());
+        if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') return;
+        msg = parsed as ClientToServerMsg;
       } catch {
         return;
       }
@@ -1155,10 +1162,22 @@ async function startServer() {
           closeTradesForPlayer(currentRoom, playerId, 'Player switched shards.');
           currentRoom.players.delete(playerId);
           currentRoom.sockets.delete(playerId);
+          currentRoom.sellerKeyByPlayerId.delete(playerId);
           broadcast(currentRoom, { type: 'player:left', playerId });
         }
         const room = getOrCreateRoom(msg.roomId);
         currentRoom = room;
+        const rawToken = typeof msg.sellerToken === 'string' ? msg.sellerToken.trim() : '';
+        const sellerKey =
+          rawToken.length >= 16 && rawToken.length <= 128
+            ? crypto.createHash('sha256').update(rawToken).digest('hex')
+            : crypto.randomBytes(16).toString('hex');
+        room.sellerKeyByPlayerId.set(playerId, sellerKey);
+        for (const l of room.marketListings) {
+          if (room.listingSellerKeys.get(l.id) === sellerKey) {
+            l.sellerId = playerId;
+          }
+        }
         const p: RemotePlayerState = {
           id: playerId,
           name: (msg.player.name || 'Wanderer').slice(0, 24),
@@ -1206,8 +1225,8 @@ async function startServer() {
             chat: room.chat.slice(-25),
             weather: room.weather,
             marketListings: room.marketListings,
-            marketHistory: room.marketHistory.slice(-20),
-            marketEscrowGold: room.marketEscrowBySeller.get(p.name.trim().toLowerCase()) ?? 0,
+            marketHistory: room.marketHistory.slice(0, 20),
+            marketEscrowGold: room.marketEscrowBySeller.get(sellerKey) ?? 0,
           },
         });
         broadcast(room, { type: 'player:updated', player: p }, playerId);
@@ -1265,7 +1284,7 @@ async function startServer() {
 
       if (msg.type === 'enemy:hit') {
         const enemy = currentRoom.enemies.get(msg.enemyId);
-        if (!enemy || !enemy.alive) return;
+        if (!enemy || !enemy.alive || !Number.isFinite(msg.damage)) return;
         const clampedDmg = Math.max(1, Math.min(320, Math.round(msg.damage)));
         enemy.hp = Math.max(0, enemy.hp - clampedDmg);
         enemy.lastHitAt = Date.now();
@@ -1901,7 +1920,7 @@ async function startServer() {
 
       if (msg.type === 'trade:update') {
         const trade = currentRoom.trades.get(msg.tradeId);
-        if (!trade) return;
+        if (!trade || !Number.isFinite(msg.gold)) return;
         const clampedGold = Math.max(0, Math.min(10000000, Math.floor(msg.gold)));
         const safeItems: InventoryItem[] = Array.isArray(msg.items) ? msg.items.slice(0, 6) : [];
         if (trade.aId === playerId) {
@@ -1955,7 +1974,7 @@ async function startServer() {
 
       if (msg.type === 'trade:cancel') {
         const trade = currentRoom.trades.get(msg.tradeId);
-        if (!trade) return;
+        if (!trade || (trade.aId !== playerId && trade.bId !== playerId)) return;
         currentRoom.trades.delete(trade.id);
         sendJson(currentRoom.sockets.get(trade.aId), {
           type: 'trade:closed',
@@ -1971,10 +1990,14 @@ async function startServer() {
       }
 
       if (msg.type === 'market:list') {
+        if (!Number.isFinite(msg.price) || msg.price < 1) {
+          sendJson(ws, { type: 'market:error', message: 'Invalid listing price.' });
+          return;
+        }
         const cleanPrice = Math.max(1, Math.min(9999999, Math.floor(msg.price)));
-        const sellerKey = me.name.trim().toLowerCase();
+        const mySellerKey = currentRoom.sellerKeyByPlayerId.get(playerId) || playerId;
         const sellerCount = currentRoom.marketListings.filter(
-          (l) => l.sellerId === playerId || l.sellerName.trim().toLowerCase() === sellerKey,
+          (l) => currentRoom!.listingSellerKeys.get(l.id) === mySellerKey,
         ).length;
         if (sellerCount >= 8) {
           sendJson(ws, { type: 'market:error', message: 'You already have 8 active listings on this shard.' });
@@ -1997,6 +2020,7 @@ async function startServer() {
           listedAt: Date.now(),
         };
         currentRoom.marketListings.unshift(listing);
+        currentRoom.listingSellerKeys.set(listing.id, mySellerKey);
         sendJson(ws, {
           type: 'market:listed',
           listingId: listing.id,
@@ -2006,7 +2030,7 @@ async function startServer() {
         broadcast(currentRoom, {
           type: 'market:updated',
           listings: currentRoom.marketListings,
-          history: currentRoom.marketHistory.slice(-20),
+          history: currentRoom.marketHistory.slice(0, 20),
         });
         pushChat(
           currentRoom,
@@ -2024,18 +2048,20 @@ async function startServer() {
           return;
         }
         const listing = currentRoom.marketListings[idx];
-        const sellerKey = listing.sellerName.trim().toLowerCase();
-        if (listing.sellerId === playerId || sellerKey === me.name.trim().toLowerCase()) {
+        const mySellerKey = currentRoom.sellerKeyByPlayerId.get(playerId) || playerId;
+        const listingSellerKey = currentRoom.listingSellerKeys.get(listing.id) || listing.sellerId;
+        if (listing.sellerId === playerId || listingSellerKey === mySellerKey) {
           sendJson(ws, { type: 'market:error', message: 'Use Cancel Listing to reclaim your own item.' });
           return;
         }
-        if (msg.buyerGold < listing.unitPrice) {
+        if (!Number.isFinite(msg.buyerGold) || msg.buyerGold < listing.unitPrice) {
           sendJson(ws, { type: 'market:error', message: `Need ${listing.unitPrice.toLocaleString()}g to buy this listing.` });
           return;
         }
         currentRoom.marketListings.splice(idx, 1);
-        const newEscrow = (currentRoom.marketEscrowBySeller.get(sellerKey) ?? 0) + listing.unitPrice;
-        currentRoom.marketEscrowBySeller.set(sellerKey, newEscrow);
+        currentRoom.listingSellerKeys.delete(listing.id);
+        const newEscrow = (currentRoom.marketEscrowBySeller.get(listingSellerKey) ?? 0) + listing.unitPrice;
+        currentRoom.marketEscrowBySeller.set(listingSellerKey, newEscrow);
 
         const sale: MarketSaleRecord = {
           id: `sale_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2057,8 +2083,8 @@ async function startServer() {
           sellerName: listing.sellerName,
         });
 
-        for (const [pid, p] of currentRoom.players.entries()) {
-          if (p.name.trim().toLowerCase() === sellerKey) {
+        for (const [pid] of currentRoom.players.entries()) {
+          if (currentRoom.sellerKeyByPlayerId.get(pid) === listingSellerKey) {
             sendJson(currentRoom.sockets.get(pid), { type: 'market:escrow', escrowGold: newEscrow });
           }
         }
@@ -2066,7 +2092,7 @@ async function startServer() {
         broadcast(currentRoom, {
           type: 'market:updated',
           listings: currentRoom.marketListings,
-          history: currentRoom.marketHistory.slice(-20),
+          history: currentRoom.marketHistory.slice(0, 20),
         });
         pushChat(
           currentRoom,
@@ -2081,33 +2107,38 @@ async function startServer() {
         const idx = currentRoom.marketListings.findIndex((l) => l.id === msg.listingId);
         if (idx === -1) return;
         const listing = currentRoom.marketListings[idx];
-        const sellerKey = listing.sellerName.trim().toLowerCase();
-        if (listing.sellerId !== playerId && sellerKey !== me.name.trim().toLowerCase()) {
+        const mySellerKey = currentRoom.sellerKeyByPlayerId.get(playerId) || playerId;
+        const listingSellerKey = currentRoom.listingSellerKeys.get(listing.id);
+        const ownsListing = listingSellerKey ? listingSellerKey === mySellerKey : listing.sellerId === playerId;
+        if (!ownsListing) {
           sendJson(ws, { type: 'market:error', message: 'You can only cancel your own listings.' });
           return;
         }
         currentRoom.marketListings.splice(idx, 1);
+        currentRoom.listingSellerKeys.delete(listing.id);
         sendJson(ws, { type: 'market:cancelled', listingId: listing.id, item: listing.item });
         broadcast(currentRoom, {
           type: 'market:updated',
           listings: currentRoom.marketListings,
-          history: currentRoom.marketHistory.slice(-20),
+          history: currentRoom.marketHistory.slice(0, 20),
         });
         return;
       }
 
       if (msg.type === 'market:claim') {
-        const sellerKey = me.name.trim().toLowerCase();
-        const payout = currentRoom.marketEscrowBySeller.get(sellerKey) ?? 0;
+        const mySellerKey = currentRoom.sellerKeyByPlayerId.get(playerId) || playerId;
+        const payout = currentRoom.marketEscrowBySeller.get(mySellerKey) ?? 0;
         if (payout <= 0) return;
-        currentRoom.marketEscrowBySeller.set(sellerKey, 0);
+        currentRoom.marketEscrowBySeller.set(mySellerKey, 0);
         sendJson(ws, { type: 'market:claimed', gold: payout });
         sendJson(ws, { type: 'market:escrow', escrowGold: 0 });
         return;
       }
 
       if (msg.type === 'weather:shift') {
-        const nextKind: WeatherKind = msg.kind ?? currentRoom.weather.forecast;
+        const candidate: WeatherKind = msg.kind ?? currentRoom.weather.forecast;
+        if (!candidate || !(candidate in WEATHER_META)) return;
+        const nextKind: WeatherKind = candidate;
         currentRoom.weather = {
           kind: nextKind,
           intensity: nextKind === 'STORM' ? 0.95 : nextKind === 'RAIN' || nextKind === 'SNOW' ? 0.8 : 0.65,
@@ -2130,6 +2161,7 @@ async function startServer() {
       const p = currentRoom.players.get(playerId);
       currentRoom.players.delete(playerId);
       currentRoom.sockets.delete(playerId);
+      currentRoom.sellerKeyByPlayerId.delete(playerId);
       broadcast(currentRoom, { type: 'player:left', playerId });
       if (p) pushChat(currentRoom, 'Realm', `${p.name} left the shard.`, true);
       if (currentRoom.sockets.size === 0 && currentRoom.id !== 'britannia-1') {

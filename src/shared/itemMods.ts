@@ -1813,6 +1813,7 @@ export function aggregateEquipmentMods(items: Array<{ mods?: ItemModEntry[] }>):
   out.damageIncrease = Math.min(100, out.damageIncrease);
   out.hitChanceIncrease = Math.min(45, out.hitChanceIncrease);
   out.defenseChanceIncrease = Math.min(45, out.defenseChanceIncrease);
+  out.swingSpeedIncrease = Math.min(60, out.swingSpeedIncrease);
   out.lowerManaCost = Math.min(40, out.lowerManaCost);
   out.lowerReagentCost = Math.min(100, out.lowerReagentCost);
   out.lowerRequirements = Math.min(100, out.lowerRequirements);

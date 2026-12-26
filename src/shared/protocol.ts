@@ -1,4 +1,4 @@
-import type { InventoryItem, Notoriety } from './britannia';
+import type { InventoryItem, Notoriety } from './britannia.ts';
 import type {
   DungeonAltar,
   DungeonChest,
@@ -9,9 +9,9 @@ import type {
   DungeonTrapKind,
   DungeonUrn,
   ZoneId,
-} from './dungeon';
-import type { CustomWorldSpawn, DungeonSiteId, DungeonSiteState, SpawnArchetype, TownId } from './world';
-import type { WeatherKind, WeatherState } from './homestead';
+} from './dungeon.ts';
+import type { CustomWorldSpawn, DungeonSiteId, DungeonSiteState, SpawnArchetype, TownId } from './world.ts';
+import type { WeatherKind, WeatherState } from './homestead.ts';
 
 import type {
   HeroBackStyle,
@@ -19,7 +19,7 @@ import type {
   HeroBuildStyle,
   HeroHeadwearStyle,
   HeroMoveStyle,
-} from './assetPlaces';
+} from './assetPlaces.ts';
 
 export type HeroHairStyle = 'SHORT' | 'LONG' | 'PONYTAIL' | 'TOPKNOT' | 'BALD';
 
@@ -160,6 +160,7 @@ export type ClientToServerMsg =
   | {
       type: 'room:join';
       roomId: string;
+      sellerToken?: string;
       player: {
         name: string;
         title: string;

@@ -1,4 +1,4 @@
-import type { SkillKey } from './britannia';
+import type { SkillKey } from './britannia.ts';
 
 export type CharacterMode = 'NORMAL' | 'SOULBOUND';
 export type BalanceAlignment = 'NONE' | 'GOOD' | 'EVIL';

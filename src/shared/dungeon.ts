@@ -20,7 +20,7 @@ import {
   type DungeonSiteState,
   type SpawnArchetype,
   type TownId,
-} from './world';
+} from './world.ts';
 
 export type ZoneId = 'TOWN' | 'DUNGEON' | 'HOMESTEAD';
 

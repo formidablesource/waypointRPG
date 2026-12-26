@@ -18,6 +18,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -358,63 +359,96 @@ export function subscribeCloudMarketListings(
   onData: (state: CloudMarketState) => void,
   onError?: (err: unknown) => void,
 ): Unsubscribe {
-  const q = query(
+  let latestListings: MarketListing[] = [];
+  let latestHistory: MarketSaleRecord[] = [];
+  let latestEscrowGold = 0;
+  let latestClaimableIds: string[] = [];
+
+  const emit = () => {
+    onData({
+      listings: latestListings,
+      history: latestHistory.slice(0, 30),
+      escrowGold: latestEscrowGold,
+      claimableIds: latestClaimableIds,
+    });
+  };
+
+  const openQuery = query(
     collection(db, 'market_listings'),
-    where('status', 'in', ['OPEN', 'SOLD']),
+    where('status', '==', 'OPEN'),
     limit(60),
   );
-  return onSnapshot(
-    q,
+  const soldQuery = query(
+    collection(db, 'market_listings'),
+    where('status', '==', 'SOLD'),
+    limit(40),
+  );
+
+  const handleErr = (error: unknown) => {
+    if (onError) onError(error);
+    else console.error('Cloud marketplace subscription error:', error);
+  };
+
+  const unsubOpen = onSnapshot(
+    openQuery,
     (snap) => {
       const listings: MarketListing[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data() as CloudMarketDoc;
+        const createdMs = d.createdAt instanceof Timestamp ? d.createdAt.toMillis() : Date.now();
+        listings.push({
+          id: docSnap.id,
+          sellerId: d.sellerUid,
+          sellerName: d.sellerName,
+          item: d.item,
+          unitPrice: d.priceGold,
+          listedAt: createdMs,
+        });
+      });
+      listings.sort((a, b) => b.listedAt - a.listedAt);
+      latestListings = listings;
+      emit();
+    },
+    handleErr,
+  );
+
+  const unsubSold = onSnapshot(
+    soldQuery,
+    (snap) => {
       const history: MarketSaleRecord[] = [];
       let escrowGold = 0;
       const claimableIds: string[] = [];
-
       snap.forEach((docSnap) => {
         const d = docSnap.data() as CloudMarketDoc;
         const createdMs = d.createdAt instanceof Timestamp ? d.createdAt.toMillis() : Date.now();
         const updatedMs = d.updatedAt instanceof Timestamp ? d.updatedAt.toMillis() : createdMs;
-        if (d.status === 'OPEN') {
-          listings.push({
-            id: docSnap.id,
-            sellerId: d.sellerUid,
-            sellerName: d.sellerName,
-            item: d.item,
-            unitPrice: d.priceGold,
-            listedAt: createdMs,
-          });
-        } else if (d.status === 'SOLD') {
-          history.push({
-            id: docSnap.id,
-            itemName: d.item?.name || 'Item',
-            quantity: d.item?.quantity || 1,
-            price: d.priceGold,
-            sellerName: d.sellerName,
-            buyerName: d.buyerName || 'Adventurer',
-            soldAt: updatedMs,
-          });
-          if (currentUid && d.sellerUid === currentUid) {
-            escrowGold += Math.max(0, Math.floor(d.priceGold || 0));
-            claimableIds.push(docSnap.id);
-          }
+        history.push({
+          id: docSnap.id,
+          itemName: d.item?.name || 'Item',
+          quantity: d.item?.quantity || 1,
+          price: d.priceGold,
+          sellerName: d.sellerName,
+          buyerName: d.buyerName || 'Adventurer',
+          soldAt: updatedMs,
+        });
+        if (currentUid && d.sellerUid === currentUid) {
+          escrowGold += Math.max(0, Math.floor(d.priceGold || 0));
+          claimableIds.push(docSnap.id);
         }
       });
-
-      listings.sort((a, b) => b.listedAt - a.listedAt);
       history.sort((a, b) => b.soldAt - a.soldAt);
-      onData({
-        listings,
-        history: history.slice(0, 30),
-        escrowGold,
-        claimableIds,
-      });
+      latestHistory = history;
+      latestEscrowGold = escrowGold;
+      latestClaimableIds = claimableIds;
+      emit();
     },
-    (error) => {
-      if (onError) onError(error);
-      else console.error('Cloud marketplace subscription error:', error);
-    },
+    handleErr,
   );
+
+  return () => {
+    unsubOpen();
+    unsubSold();
+  };
 }
 
 export async function createCloudMarketListing(params: {
@@ -454,23 +488,25 @@ export async function buyCloudMarketListing(params: {
   const docPath = `market_listings/${params.listingId}`;
   const ref = doc(db, 'market_listings', params.listingId);
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) throw new Error('Listing no longer exists.');
-    const data = snap.data() as CloudMarketDoc;
-    if (data.status !== 'OPEN') throw new Error('Listing was already claimed or cancelled.');
-    if (data.sellerUid === params.buyerUid) throw new Error('Cannot buy your own listing.');
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Listing no longer exists.');
+      const data = snap.data() as CloudMarketDoc;
+      if (data.status !== 'OPEN') throw new Error('Listing was already claimed or cancelled.');
+      if (data.sellerUid === params.buyerUid) throw new Error('Cannot buy your own listing.');
 
-    await updateDoc(ref, {
-      status: 'SOLD',
-      buyerUid: params.buyerUid,
-      buyerName: (params.buyerName || 'Adventurer').trim().slice(0, 32) || 'Adventurer',
-      updatedAt: serverTimestamp(),
+      tx.update(ref, {
+        status: 'SOLD',
+        buyerUid: params.buyerUid,
+        buyerName: (params.buyerName || 'Adventurer').trim().slice(0, 32) || 'Adventurer',
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        item: data.item,
+        priceGold: data.priceGold,
+        sellerName: data.sellerName,
+      };
     });
-    return {
-      item: data.item,
-      priceGold: data.priceGold,
-      sellerName: data.sellerName,
-    };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, docPath);
   }
@@ -480,15 +516,17 @@ export async function cancelCloudMarketListing(listingId: string): Promise<Inven
   const docPath = `market_listings/${listingId}`;
   const ref = doc(db, 'market_listings', listingId);
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) throw new Error('Listing no longer exists.');
-    const data = snap.data() as CloudMarketDoc;
-    if (data.status !== 'OPEN') throw new Error('Listing is no longer open.');
-    await updateDoc(ref, {
-      status: 'CANCELLED',
-      updatedAt: serverTimestamp(),
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Listing no longer exists.');
+      const data = snap.data() as CloudMarketDoc;
+      if (data.status !== 'OPEN') throw new Error('Listing is no longer open.');
+      tx.update(ref, {
+        status: 'CANCELLED',
+        updatedAt: serverTimestamp(),
+      });
+      return data.item;
     });
-    return data.item;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, docPath);
   }
@@ -496,22 +534,30 @@ export async function cancelCloudMarketListing(listingId: string): Promise<Inven
 
 export async function claimCloudMarketEscrow(listingIds: string[]): Promise<number> {
   let claimedGold = 0;
+  let lastError: unknown = null;
   for (const id of listingIds) {
     const docPath = `market_listings/${id}`;
     const ref = doc(db, 'market_listings', id);
     try {
-      const snap = await getDoc(ref);
-      if (!snap.exists()) continue;
-      const data = snap.data() as CloudMarketDoc;
-      if (data.status !== 'SOLD') continue;
-      await updateDoc(ref, {
-        status: 'CLAIMED',
-        updatedAt: serverTimestamp(),
+      const gold = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) return 0;
+        const data = snap.data() as CloudMarketDoc;
+        if (data.status !== 'SOLD') return 0;
+        tx.update(ref, {
+          status: 'CLAIMED',
+          updatedAt: serverTimestamp(),
+        });
+        return Math.max(0, Math.floor(data.priceGold || 0));
       });
-      claimedGold += Math.max(0, Math.floor(data.priceGold || 0));
+      claimedGold += gold;
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, docPath);
+      lastError = error;
+      console.error(`Failed claiming escrow listing ${docPath}:`, error);
     }
+  }
+  if (claimedGold === 0 && lastError) {
+    handleFirestoreError(lastError, OperationType.UPDATE, 'market_listings');
   }
   return claimedGold;
 }

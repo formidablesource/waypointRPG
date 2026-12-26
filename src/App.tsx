@@ -239,6 +239,22 @@ const HERO_APPEARANCE_KEY = 'waypoint_hero_appearance_v1';
 const LEGACY_HERO_APPEARANCE_KEY = 'shardwalk_hero_appearance_v1';
 const PARTY_DUNGEONS_KEY = 'waypoint_party_dungeons_v1';
 const LEGACY_PARTY_DUNGEONS_KEY = 'shardwalk_party_dungeons_v1';
+const SELLER_TOKEN_KEY = 'waypoint_seller_token_v1';
+
+function getOrCreateSellerToken(): string {
+  try {
+    const existing = window.localStorage.getItem(SELLER_TOKEN_KEY);
+    if (existing && existing.length >= 16) return existing;
+    const token =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `tok_${Date.now()}_${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`;
+    window.localStorage.setItem(SELLER_TOKEN_KEY, token);
+    return token;
+  } catch {
+    return `tok_${Date.now()}_${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`;
+  }
+}
 
 function hasLocalProfileSaved(): boolean {
   try {
@@ -889,7 +905,7 @@ function GameApp() {
       }
       const inDung = zoneRef.current === 'DUNGEON';
       const site = dungeonSitesRef.current.find((d) => d.id === dungeonIdRef.current);
-      const dungMult = inDung ? getDungeonSkillGainMultiplier(site?.tier ?? 1, floor) : 1.0;
+      const dungMult = inDung ? getDungeonSkillGainMultiplier(site?.tier ?? 1, floorRef.current) : 1.0;
 
       const { skills, result } = tryAdvanceSkill(base.skills, skillKey, opts);
       let finalSkills = skills;
@@ -929,7 +945,7 @@ function GameApp() {
       }
       return next;
     },
-    [floor, showToast],
+    [showToast],
   );
 
   const mutateProfile = useCallback(
@@ -3390,6 +3406,7 @@ function GameApp() {
           JSON.stringify({
             type: 'room:join',
             roomId: roomIdRef.current,
+            sellerToken: getOrCreateSellerToken(),
             player: {
               name: p.name,
               title: computeCharacterTitle(p.skills).title,
@@ -3654,7 +3671,7 @@ function GameApp() {
               next = applySkillRoll(next, 'magery_eval_med', { guaranteedBonus: false });
               next.hp = Math.min(next.maxHp, next.hp + (vampDrain ? 16 : 8));
               next.stamina = Math.min(next.maxStamina, next.stamina + 15);
-              if (msg.isBoss) next.highestFloor = Math.max(next.highestFloor, floor);
+              if (msg.isBoss) next.highestFloor = Math.max(next.highestFloor, floorRef.current);
               return next;
             });
           }
@@ -3918,7 +3935,7 @@ function GameApp() {
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       wsRef.current?.close();
     };
-  }, [applySkillRoll, floor, mutateProfile, mutateUa, roomId, sendWs, showToast]);
+  }, [applySkillRoll, mutateProfile, mutateUa, roomId, sendWs, showToast]);
 
   // Client-side Solo Realm dispatcher for static GitHub Pages hosting (when no WS server is attached)
   useEffect(() => {

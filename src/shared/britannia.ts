@@ -1,11 +1,11 @@
-import type { HeroHairStyle } from './protocol';
+import type { HeroHairStyle } from './protocol.ts';
 import type {
   HeroBackStyle,
   HeroBeardStyle,
   HeroBuildStyle,
   HeroHeadwearStyle,
   HeroMoveStyle,
-} from './assetPlaces';
+} from './assetPlaces.ts';
 import {
   aggregateEquipmentMods,
   computeEffectiveWeaponStats,
@@ -13,9 +13,9 @@ import {
   type AggregatedModTotals,
   type ItemModEntry,
   type WeaponBaseStats,
-} from './itemMods';
+} from './itemMods.ts';
 
-export * from './itemMods';
+export * from './itemMods.ts';
 
 export const SINGLE_SKILL_CAP = 1000;
 export const COMBINED_SKILL_CAP = 7000;

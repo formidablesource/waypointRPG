@@ -1,9 +1,9 @@
-import type { InventoryItem } from './britannia';
+import type { InventoryItem } from './britannia.ts';
 import type {
   CameraPresetMode,
   HeroMoveStyle,
   HomesteadHouseStyle,
-} from './assetPlaces';
+} from './assetPlaces.ts';
 
 export type WeatherKind = 'CLEAR' | 'OVERCAST' | 'RAIN' | 'STORM' | 'SNOW';
 export type DayPhase = 'DAWN' | 'DAY' | 'DUSK' | 'NIGHT';
