@@ -1,0 +1,260 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function hasAdventurerKeys(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'templateId', 'homeTownId', 'cloakColor', 'hotbar', 'packCapacity',
+          'gold', 'bankGold', 'ghostMode', 'feluccaPvp',
+          'murderCounts', 'totalSkillTenths', 'highestFloor',
+          'weaponDurability', 'armorDurability',
+          'hp', 'maxHp', 'mana', 'maxMana', 'stamina', 'maxStamina',
+          'skills', 'equipment', 'inventory', 'virtues', 'companions',
+          'appearance', 'homestead', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'templateId', 'homeTownId', 'cloakColor', 'hotbar', 'packCapacity',
+          'gold', 'bankGold', 'ghostMode', 'feluccaPvp',
+          'murderCounts', 'totalSkillTenths', 'highestFloor',
+          'weaponDurability', 'armorDurability',
+          'hp', 'maxHp', 'mana', 'maxMana', 'stamina', 'maxStamina',
+          'skills', 'equipment', 'inventory', 'virtues', 'companions',
+          'appearance', 'homestead', 'createdAt', 'updatedAt'
+        ]);
+    }
+
+    function isValidAdventurerIdentity(data) {
+      return data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 32
+        && data.templateId is string && data.templateId.size() >= 1 && data.templateId.size() <= 32
+        && data.homeTownId is string && data.homeTownId.size() >= 1 && data.homeTownId.size() <= 32
+        && data.homeTownId.matches('^[a-z0-9_-]+$')
+        && data.cloakColor is string && data.cloakColor.size() >= 4 && data.cloakColor.size() <= 16
+        && data.cloakColor.matches('^#[0-9a-fA-F]{3,8}$');
+    }
+
+    function isValidHotbar(hotbar) {
+      return hotbar is map
+        && hotbar.keys().hasAll(['lmb', 'rmb', 'slots'])
+        && hotbar.keys().hasOnly(['lmb', 'rmb', 'slots'])
+        && hotbar.lmb is string && hotbar.lmb.size() <= 40
+        && hotbar.rmb is string && hotbar.rmb.size() <= 40
+        && hotbar.slots is list && hotbar.slots.size() == 5
+        && hotbar.slots[0] is string && hotbar.slots[0].size() <= 40;
+    }
+
+    function isValidAdventurerStats(data) {
+      return data.packCapacity is int && data.packCapacity >= 10 && data.packCapacity <= 60
+        && data.gold is int && data.gold >= 0 && data.gold <= 100000000
+        && data.bankGold is int && data.bankGold >= 0 && data.bankGold <= 100000000
+        && data.ghostMode is bool
+        && data.feluccaPvp is bool
+        && data.murderCounts is int && data.murderCounts >= 0 && data.murderCounts <= 10000
+        && data.totalSkillTenths is int && data.totalSkillTenths >= 0 && data.totalSkillTenths <= 7000
+        && data.highestFloor is int && data.highestFloor >= 0 && data.highestFloor <= 1000
+        && data.weaponDurability is int && data.weaponDurability >= 0 && data.weaponDurability <= 100
+        && data.armorDurability is int && data.armorDurability >= 0 && data.armorDurability <= 100;
+    }
+
+    function isValidAdventurerVitals(data) {
+      return data.hp is int && data.hp >= 0 && data.hp <= 2000
+        && data.maxHp is int && data.maxHp >= 1 && data.maxHp <= 2000
+        && data.mana is int && data.mana >= 0 && data.mana <= 2000
+        && data.maxMana is int && data.maxMana >= 1 && data.maxMana <= 2000
+        && data.stamina is int && data.stamina >= 0 && data.stamina <= 2000
+        && data.maxStamina is int && data.maxStamina >= 1 && data.maxStamina <= 2000;
+    }
+
+    function isValidHomestead(h) {
+      return h is map
+        && h.keys().hasAll(['tier', 'houseStyle', 'name', 'plots', 'furniture', 'stash', 'totalHarvested'])
+        && h.keys().hasOnly(['tier', 'houseStyle', 'name', 'plots', 'furniture', 'stash', 'totalHarvested'])
+        && h.tier is int && h.tier >= 1 && h.tier <= 3
+        && h.houseStyle is string && h.houseStyle.size() <= 32
+        && h.name is string && h.name.size() >= 1 && h.name.size() <= 48
+        && h.plots is list && h.plots.size() <= 9
+        && (h.plots.size() == 0 || h.plots[0] is map)
+        && h.furniture is list && h.furniture.size() <= 20
+        && (h.furniture.size() == 0 || h.furniture[0] is map)
+        && h.stash is list && h.stash.size() <= 50
+        && (h.stash.size() == 0 || h.stash[0] is map)
+        && h.totalHarvested is int && h.totalHarvested >= 0 && h.totalHarvested <= 1000000;
+    }
+
+    function isValidAdventurerCollections(data) {
+      return data.skills is map && data.skills.size() <= 46
+        && data.equipment is map && data.equipment.size() <= 8
+        && data.inventory is list && data.inventory.size() <= 60
+        && (data.inventory.size() == 0 || data.inventory[0] is map)
+        && data.virtues is map && data.virtues.size() <= 4
+        && data.companions is list && data.companions.size() <= 5
+        && (data.companions.size() == 0 || data.companions[0] is map)
+        && data.appearance is map && data.appearance.size() <= 12;
+    }
+
+    function isValidAdventurer(data) {
+      return hasAdventurerKeys(data)
+        && isValidAdventurerIdentity(data)
+        && isValidHotbar(data.hotbar)
+        && isValidAdventurerStats(data)
+        && isValidAdventurerVitals(data)
+        && isValidAdventurerCollections(data)
+        && isValidHomestead(data.homestead)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMarketListing(data) {
+      return data.keys().hasAll([
+          'sellerUid', 'sellerName', 'priceGold', 'item', 'status',
+          'buyerUid', 'buyerName', 'roomId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sellerUid', 'sellerName', 'priceGold', 'item', 'status',
+          'buyerUid', 'buyerName', 'roomId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.sellerUid)
+        && data.sellerName is string && data.sellerName.size() >= 1 && data.sellerName.size() <= 32
+        && data.priceGold is int && data.priceGold >= 1 && data.priceGold <= 100000000
+        && data.item is map && data.item.size() >= 1 && data.item.size() <= 30
+        && data.status is string && data.status in ['OPEN', 'SOLD', 'CANCELLED', 'CLAIMED']
+        && data.buyerUid is string && data.buyerUid.size() <= 128
+        && data.buyerName is string && data.buyerName.size() <= 32
+        && data.roomId is string && data.roomId.size() >= 1 && data.roomId.size() <= 28 && data.roomId.matches('^[a-zA-Z0-9_-]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data) {
+      return data.keys().hasAll([
+          'ownerId', 'kind', 'dungeonId', 'dungeonName', 'bossName',
+          'floor', 'timeMs', 'playerName', 'partyMembers', 'roomId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'kind', 'dungeonId', 'dungeonName', 'bossName',
+          'floor', 'timeMs', 'playerName', 'partyMembers', 'roomId', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.kind is string && data.kind in ['SPEEDRUN', 'BOSS_KILL']
+        && data.dungeonId is string && data.dungeonId.size() >= 1 && data.dungeonId.size() <= 40
+        && data.dungeonName is string && data.dungeonName.size() >= 1 && data.dungeonName.size() <= 64
+        && data.bossName is string && data.bossName.size() <= 64
+        && data.floor is int && data.floor >= 1 && data.floor <= 1000
+        && data.timeMs is int && data.timeMs >= 100 && data.timeMs <= 86400000
+        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 32
+        && data.partyMembers is list && data.partyMembers.size() <= 8
+        && (data.partyMembers.size() == 0 || (data.partyMembers[0] is string && data.partyMembers[0].size() <= 48))
+        && data.roomId is string && data.roomId.size() >= 1 && data.roomId.size() <= 28 && data.roomId.matches('^[a-zA-Z0-9_-]+$')
+        && data.createdAt is timestamp;
+    }
+
+    match /adventurers/{adventurerId} {
+      allow get: if isSignedIn() && isValidId(adventurerId) && request.auth.uid == adventurerId;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(adventurerId)
+        && request.auth.uid == adventurerId
+        && isValidAdventurer(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(adventurerId)
+        && request.auth.uid == adventurerId
+        && isValidAdventurer(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'templateId', 'homeTownId', 'cloakColor', 'hotbar', 'packCapacity',
+          'gold', 'bankGold', 'ghostMode', 'feluccaPvp',
+          'murderCounts', 'totalSkillTenths', 'highestFloor',
+          'weaponDurability', 'armorDurability',
+          'hp', 'maxHp', 'mana', 'maxMana', 'stamina', 'maxStamina',
+          'skills', 'equipment', 'inventory', 'virtues', 'companions',
+          'appearance', 'homestead', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(adventurerId) && request.auth.uid == adventurerId;
+    }
+
+    match /market_listings/{listingId} {
+      allow get: if isValidId(listingId);
+      allow list: if resource.data.status in ['OPEN', 'SOLD', 'CANCELLED', 'CLAIMED'];
+      allow create: if isVerified()
+        && isValidId(listingId)
+        && isValidMarketListing(incoming())
+        && incoming().sellerUid == request.auth.uid
+        && incoming().status == 'OPEN'
+        && incoming().buyerUid == ''
+        && incoming().buyerName == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(listingId)
+        && isValidMarketListing(incoming())
+        && incoming().sellerUid == existing().sellerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().status == 'OPEN'
+            && existing().sellerUid != request.auth.uid
+            && incoming().status == 'SOLD'
+            && isValidId(incoming().buyerUid)
+            && incoming().buyerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'buyerUid', 'buyerName', 'updatedAt']))
+          ||
+          (existing().status == 'OPEN'
+            && existing().sellerUid == request.auth.uid
+            && incoming().status == 'CANCELLED'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          ||
+          (existing().status == 'SOLD'
+            && existing().sellerUid == request.auth.uid
+            && incoming().status == 'CLAIMED'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isVerified()
+        && isValidId(listingId)
+        && existing().sellerUid == request.auth.uid
+        && existing().status in ['OPEN', 'CANCELLED'];
+    }
+
+    match /leaderboard_entries/{entryId} {
+      allow get: if isValidId(entryId);
+      allow list: if resource.data.kind in ['SPEEDRUN', 'BOSS_KILL'];
+      allow create: if isVerified()
+        && isValidId(entryId)
+        && isValidLeaderboardEntry(incoming())
+        && incoming().createdAt == request.time;
+      allow delete: if isVerified()
+        && isValidId(entryId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}

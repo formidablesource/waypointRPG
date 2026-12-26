@@ -1,0 +1,307 @@
+{
+  "entities": {
+    "Adventurer": {
+      "title": "Adventurer",
+      "description": "Cloud-saved Waypoint: Britannia adventurer profile, skills, vitals, equipment, durability, virtues, inventory, companions, 3D appearance, and homestead estate.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this adventurer record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Adventurer display name.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "templateId": {
+          "type": "string",
+          "description": "Selected starting build template identifier.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "homeTownId": {
+          "type": "string",
+          "description": "Selected home settlement town identifier.",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "cloakColor": {
+          "type": "string",
+          "description": "Hex color for the hero's cloak.",
+          "minLength": 4,
+          "maxLength": 16,
+          "pattern": "^#[0-9a-fA-F]{3,8}$"
+        },
+        "hotbar": {
+          "type": "object",
+          "description": "Rebindable LMB, RMB, and 1-5 ability slot bindings."
+        },
+        "packCapacity": {
+          "type": "integer",
+          "description": "Maximum unequipped backpack slots (10..30)."
+        },
+        "gold": {
+          "type": "integer",
+          "description": "Gold carried in pack."
+        },
+        "bankGold": {
+          "type": "integer",
+          "description": "Gold safely stored in the bank vault."
+        },
+        "ghostMode": {
+          "type": "boolean",
+          "description": "Whether the adventurer is currently a spirit."
+        },
+        "feluccaPvp": {
+          "type": "boolean",
+          "description": "Optional Felucca PvP flag."
+        },
+        "murderCounts": {
+          "type": "integer",
+          "description": "Accumulated murder counts."
+        },
+        "totalSkillTenths": {
+          "type": "integer",
+          "description": "Sum of skills in integer tenths (0..7000)."
+        },
+        "highestFloor": {
+          "type": "integer",
+          "description": "Deepest procedural dungeon floor cleared."
+        },
+        "weaponDurability": {
+          "type": "integer",
+          "description": "Main-hand weapon durability (0..100)."
+        },
+        "armorDurability": {
+          "type": "integer",
+          "description": "Armor durability (0..100)."
+        },
+        "hp": { "type": "integer" },
+        "maxHp": { "type": "integer" },
+        "mana": { "type": "integer" },
+        "maxMana": { "type": "integer" },
+        "stamina": { "type": "integer" },
+        "maxStamina": { "type": "integer" },
+        "skills": {
+          "type": "object",
+          "description": "Map of up to 46 skill entries stored in integer tenths (0..1000)."
+        },
+        "equipment": {
+          "type": "object",
+          "description": "Equipped item IDs across the 8 paperdoll slots."
+        },
+        "inventory": {
+          "type": "array",
+          "description": "Bounded list of pack items, tools, materials, furniture & scrolls (max 60)."
+        },
+        "virtues": {
+          "type": "object",
+          "description": "Virtue progress for COMPASSION, HONESTY, VALOR, and SACRIFICE."
+        },
+        "companions": {
+          "type": "array",
+          "description": "Tamed creatures following the adventurer (max 5)."
+        },
+        "appearance": {
+          "type": "object",
+          "description": "3D hero customization (skin, hair, tunic, build, beard, headwear, back gear, move stance)."
+        },
+        "homestead": {
+          "type": "object",
+          "description": "Player homestead tier, houseStyle, garden crop plots, placed furniture, and vault stash."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "templateId",
+        "homeTownId",
+        "cloakColor",
+        "hotbar",
+        "packCapacity",
+        "gold",
+        "bankGold",
+        "ghostMode",
+        "feluccaPvp",
+        "murderCounts",
+        "totalSkillTenths",
+        "highestFloor",
+        "weaponDurability",
+        "armorDurability",
+        "hp",
+        "maxHp",
+        "mana",
+        "maxMana",
+        "stamina",
+        "maxStamina",
+        "skills",
+        "equipment",
+        "inventory",
+        "virtues",
+        "companions",
+        "appearance",
+        "homestead",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MarketListing": {
+      "title": "MarketListing",
+      "description": "Player-to-player marketplace item listing stored in Firestore for cross-session and static GitHub hosting trade.",
+      "type": "object",
+      "properties": {
+        "sellerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sellerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "priceGold": {
+          "type": "integer"
+        },
+        "item": {
+          "type": "object"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["OPEN", "SOLD", "CANCELLED", "CLAIMED"]
+        },
+        "buyerUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "buyerName": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 28,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "sellerUid",
+        "sellerName",
+        "priceGold",
+        "item",
+        "status",
+        "buyerUid",
+        "buyerName",
+        "roomId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Verified player dungeon speedrun and boss kill records.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["SPEEDRUN", "BOSS_KILL"]
+        },
+        "dungeonId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "dungeonName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "bossName": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "floor": {
+          "type": "integer"
+        },
+        "timeMs": {
+          "type": "integer"
+        },
+        "playerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "partyMembers": {
+          "type": "array"
+        },
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 28,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "kind",
+        "dungeonId",
+        "dungeonName",
+        "bossName",
+        "floor",
+        "timeMs",
+        "playerName",
+        "partyMembers",
+        "roomId",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/adventurers/{adventurerId}": {
+      "schema": { "$ref": "#/entities/Adventurer" },
+      "description": "Private owner-only adventurer save documents keyed by Firebase Auth UID."
+    },
+    "/market_listings/{listingId}": {
+      "schema": { "$ref": "#/entities/MarketListing" },
+      "description": "Shared cloud marketplace listings for buying, selling, cancelling, and claiming escrow gold."
+    },
+    "/leaderboard_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Shared dungeon speedrun and boss kill records."
+    }
+  }
+}
